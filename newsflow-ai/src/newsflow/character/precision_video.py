@@ -43,6 +43,9 @@ def handoff(service,w):
                    'from':s['plan']['no']-1 if w.get('continuity_policy') in CONNECTED_POLICIES and s['plan']['connection']=='continue' else None,
                    'action':s['plan']['motion'],'camera':s['plan']['motion_camera'],
                    'sound':s['plan']['sound'],'caption':s['plan']['caption'],'sfx':s['plan'].get('sfx',[])} for s in scenes]}
+    if w.get('caption_pacing') == 'visual_reveal_v1':
+        script['hook_caption'] = scenes[0]['plan']['caption']
+        script['end_caption'] = scenes[-1]['plan']['caption']
     script=EpisodeScript.model_validate(script).model_dump(by_alias=True)
     evidence=[];raws=[]
     for s in scenes:

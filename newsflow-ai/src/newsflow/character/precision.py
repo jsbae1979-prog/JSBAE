@@ -93,7 +93,7 @@ class PrecisionService:
             w={'id':uuid4().hex,'schema_version':1,'mode':'precision','state':'needs_story','revision':1,
                'request_id':request_id,'body_hash':identity,'created_at':stamp(),'scenario':None,'scenes':[],
                'story_attempts':[],'events':[],'prompt_version':'scene-still-v4','continuity_policy':POLICY,
-               'visual_reference_policy':visual.POLICY,**payload}
+               'visual_reference_policy':visual.POLICY,'caption_pacing':'visual_reveal_v1',**payload}
             self.save(w)
             return w
 
@@ -406,7 +406,7 @@ class PrecisionService:
             draft.update(id=uuid4().hex,schema_version=1,mode='precision',state='connection_review',revision=1,
                 request_id=request_id,revision_request_id=request_id,source_work_id=identifier,source_revision=revision,
                 created_at=stamp(),prompt_version='scene-still-v4',continuity_policy=POLICY,
-                visual_reference_policy=visual.POLICY,
+                visual_reference_policy=visual.POLICY,caption_pacing='visual_reveal_v1',
                 scenario=deepcopy(source['scenario']),scenes=[],story_attempts=[],events=[])
             # Archive the old assets as references, never pretend they were generated for a changed plan.
             draft['reference_history']=deepcopy(source['scenes'])

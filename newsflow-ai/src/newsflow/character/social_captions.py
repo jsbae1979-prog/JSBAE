@@ -1,5 +1,5 @@
 """Local Korean shorts captions. Code-owned effects; no AI or supplied ASS commands."""
-from .editing import _caption, _ass_time, _get
+from .editing import _caption, _ass_time, _get, ending_caption_start
 
 
 def wrap(text):
@@ -11,7 +11,7 @@ def wrap(text):
     return text[:at] + r'\N' + text[at+1:]
 
 
-def write(target, story, timeline, presets):
+def write(target, story, timeline, presets, *, precision_edges=False):
     c=presets['caption'];size=c['size'];total=timeline[-1]['start']+timeline[-1]['seconds']
     lines=['[Script Info]','ScriptType: v4.00+','PlayResX: 1080','PlayResY: 1920','WrapStyle: 0',
            'ScaledBorderAndShadow: yes','','[V4+ Styles]',
@@ -21,16 +21,18 @@ def write(target, story, timeline, presets):
     lines+=['','[Events]','Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text']
     hook=_caption(_get(story,'hook_caption',''));ending=_caption(_get(story,'end_caption',''));events=[]
     first_end=timeline[0]['start']+timeline[0]['seconds']
+    ending_start=ending_caption_start(timeline,precision_edges)
     hook_end=min(2.6, first_end,total)
     if hook:events.append((0,hook_end,'Hook',hook,330))
     for index,(scene,row) in enumerate(zip(_get(story,'scenes'),timeline)):
         text=_caption(_get(scene,'caption',''))
         if index==0 and text==hook:continue
+        if precision_edges and index==len(timeline)-1 and text==ending:continue
         start=max(row['start']+.12,hook_end if index==0 and hook else 0)
-        end=min(row['start']+row['seconds']-.12,start+3.0,total-2 if ending else total)
+        end=min(row['start']+row['seconds']-.12,start+3.0,ending_start if ending else total)
         if text and end>start:
             events.append((start,end,'Payoff' if index==len(timeline)-1 else 'Beat',text,1370))
-    if ending:events.append((max(0,total-2),total,'Payoff',ending,1370))
+    if ending:events.append((ending_start,total,'Payoff',ending,1370))
     for start,end,style,text,y in events:
         effect=r'{\an5\pos(510,'+str(y)+r')\fad(80,100)\fscx94\fscy94\t(0,120,\fscx100\fscy100)}'
         lines.append(f'Dialogue: 0,{_ass_time(start)},{_ass_time(end)},{style},,0,0,0,,{effect}{wrap(text)}')

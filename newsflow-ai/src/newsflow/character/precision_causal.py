@@ -33,6 +33,18 @@ Whole objects and fragments are different states; do not turn crumbs into whole 
 The still pose, start_state and camera must describe the same starting moment.
 For continuation, preserve the inherited framing and positions; camera movement is gradual,
 never a contradictory new starting angle. Do not compress several separate actions into one clip.
+Make the incident readable in the very first frame and first second through pose,
+start_state and framing. Avoid an introductory logo, greeting or unrelated establishing shot.
+The first caption should raise the central question without giving away its answer.
+Every following scene must visibly change the same situation, not repeat the previous action.
+Make the decisive evidence readable at phone size before the final reaction.
+Track its owner and position in prop_states; never duplicate the clue on an innocent character.
+In the final scene, show the evidence and silent reaction within its first half, then hold
+the reaction long enough to understand it. The final caption appears only near the end.
+The payoff must answer the opening question through visible action even with sound muted.
+Keep captions brief and complementary to the action; do not use them to explain missing action.
+If a natural ending can echo the opening framing, preserve object states and resolved causality;
+never reset characters or objects merely to force a loop. Do not add a farewell or end card.
 """
 
 def validate_causal(scenes):
