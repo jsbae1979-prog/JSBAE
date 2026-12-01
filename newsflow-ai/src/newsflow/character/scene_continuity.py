@@ -38,7 +38,18 @@ STORY_DIRECTION = (
 )
 
 
-def connected_prompts(story, settings, character, story_format=None):
+CINEMATIC_DIRECTION = (
+    ' The current topic defines the activity and genre; do not force the character recurring role, profession or old scenario when it conflicts with the topic. Preserve personality without reusing the same plot. '
+    ' Make the incident instantly readable without captions: in scene 1 show the character, the relevant object and its problem together within the setting; never start with a character portrait or empty background. '
+    'Give every beat a different narrative function: discovery, attempt, consequence, reveal or reaction. '
+    'Use a single concrete action with a visible result per scene and a clear cause and effect; avoid repeating investigation poses. '
+    'Plan simple visual geography for recurring objects; name each important prop consistently and show where it moves. '
+    'Vary shot sizes purposefully, from a readable environment view to object detail and reaction, while preserving screen direction and continuity. '
+    'Favor expressive physical acting and readable staging over spectacle. Captions add a brief reaction, not an explanation of what is visible. '
+)
+
+
+def connected_prompts(story, settings, character, story_format=None, *, cinematic=False):
     """Keep full user fields within the existing API limit; frame state wins over plans."""
     from .kling import VIDEO_PROMPT_LIMIT
     result = []
@@ -57,6 +68,14 @@ def connected_prompts(story, settings, character, story_format=None):
             ('Ambient effects only: ' + (scene.sound or 'environment ambience') + '.' if settings['sound']=='on' else 'Silent video.'),
             'No dialogue, no voices, no music, no on-screen text.',
         ]
+        if cinematic:
+            direction = ('Readable visual storytelling: one concrete action changes the situation; show the key prop and character together. '
+                         'Use the requested shot size to reveal the action and reaction; retain the same set, object placement and lighting. '
+                         'No character portrait on a blank background.' if index == 0 else
+                         'Readable cause and effect: continue the same set and props from the supplied frame, '
+                         'show the action and its visible consequence, and use the requested framing to distinguish this beat.')
+            if len(' '.join(parts + [direction])) <= VIDEO_PROMPT_LIMIT:
+                parts.insert(3, direction)
         # Planned prior action is optional context, never a substitute for the observed frame.
         # Omit only this duplicate context if it would overflow; do not truncate user fields.
         if index:
