@@ -245,4 +245,16 @@ def advance_trend_sequence(access, run_id):
             fetch_scoped=video.fetch, output_dir=folder,
             ffmpeg=getattr(access.app.state.character, 'ffmpeg', None),
             ffprobe=getattr(access.app.state.character, 'ffprobe', None))
-        return sequence.advance(run_id, ctx['plan'], image_selection=ctx['policy']['image_selection'], authorized=True)
+        # Acquire the same reentrant lock as Image Studio before claiming an image stage.
+        # A simultaneous manual image simply postpones this scene until the scheduler's next tick.
+        from contextlib import nullcontext
+        from filelock import Timeout
+        guard = nullcontext()
+        if ctx['position'] is not None and ctx['images']['scenes'][position]['state'] == 'pending' and (
+                ctx['plan']['scenes'][position]['image_role'] in {'start','destination'}):
+            try:
+                guard = access.app.state.image_studio.generation.owner.lock.acquire(timeout=0)
+            except Timeout:
+                return {'state':'waiting_image_slot','position':position}
+        with guard:
+            return sequence.advance(run_id, ctx['plan'], image_selection=ctx['policy']['image_selection'], authorized=True)

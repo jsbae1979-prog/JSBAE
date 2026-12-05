@@ -26,8 +26,8 @@ class KeyframeExecutor:
             raise ValueError('이어지는 장면은 앞 영상의 마지막 프레임이 필요합니다.')
         claimed = self.journal.transition(identifier, position, expected='pending', state='claimed')
         try:
-            draft = self.images.create_draft(rows[position]['image_prompt'], selection,
-                                             request_id=claimed['request_id'])
+            draft = claimed.get('deferred_draft_id') or self.images.create_draft(
+                rows[position]['image_prompt'], selection, request_id=claimed['request_id'])
             self.journal.transition(identifier, position, expected='claimed', state='prepared',
                                     fields={'draft_id': draft})
         except Exception:

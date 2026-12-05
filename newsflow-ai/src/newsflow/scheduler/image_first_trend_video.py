@@ -201,6 +201,6 @@ class ImageFirstTrendVideoStages(TrendVideoStages):
                     pass
             attached = attach_clips(self.access.app, self.run_id, plan_id)
             start_composition(self.access.app, self.run_id, plan_id, attached['revision'])
-        elif result['state'] not in {'image_ready', 'submitted', 'downloaded', 'running'}:
+        elif result['state'] not in {'waiting_image_slot','image_ready', 'submitted', 'downloaded', 'running'}:
             raise WorkflowError('영상 장면 생성 상태를 확인하세요.')
         return {'status': 'running'}
