@@ -6,6 +6,7 @@ store; constructing or entering the scope performs no provider request.
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
+import json
 from pathlib import Path
 from threading import current_thread
 
@@ -118,14 +119,22 @@ class _ScopedVideo:
         from newsflow.trend.keyframe_plan import spoken_motion_prompt
         story = ctx['plan']['story']
         original_scene = story['scenes'][ctx['position']]
-        prompt = spoken_motion_prompt(style=story['visual_style'], visual=original_scene['visual'],
-                                      movement=recovered['movement'] if recovered else original_scene['movement'],
-                                      end_state=scene['end_state'], shot_role=scene.get('shot_role'),
-                                      setting=original_scene.get('setting'),
-                                      inherit_view=scene.get('connection') == 'continue')
-        if scene.get('timed_beat'):
-            from newsflow.trend.timed_direction_review import with_timed_beat
-            prompt = with_timed_beat(prompt, scene['timed_beat']) if recovered else scene['motion_prompt']
+        if scene.get('prior_result'):
+            # Use the sealed handoff, including later direction corrections, at the actual API boundary.
+            prompt = scene['motion_prompt']
+            if recovered:
+                from newsflow.trend.timed_direction_review import pack_motion
+                header, fields = prompt.rsplit('\n', 1)
+                prompt = pack_motion(header, dict(json.loads(fields), movement=recovered['movement']))
+        else:
+            prompt = spoken_motion_prompt(style=story['visual_style'], visual=original_scene['visual'],
+                                          movement=recovered['movement'] if recovered else original_scene['movement'],
+                                          end_state=scene['end_state'], shot_role=scene.get('shot_role'),
+                                          setting=original_scene.get('setting'),
+                                          inherit_view=scene.get('connection') == 'continue')
+            if scene.get('timed_beat'):
+                from newsflow.trend.timed_direction_review import with_timed_beat
+                prompt = with_timed_beat(prompt, scene['timed_beat']) if recovered else scene['motion_prompt']
         # Preserve saved plan fingerprints; add performance direction only to the provider request.
         if any(word in (original_scene['visual'] + original_scene['movement'])
                for word in ('주사기','이식','손목','손으로','왼손','오른손','내려놓','도구')):

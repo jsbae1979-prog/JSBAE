@@ -58,6 +58,14 @@ def trend_multishot_candidate(payload, planned_prompt, *, model, connection):
         second += ' Style (medium and lighting only; scene overrides location and framing): ' + style.strip()
     if end_state.strip():
         second += ' End state: ' + end_state.strip()
+    if data.get('prior_result'):
+        first += ' Match the same prop and position after: ' + data['prior_result']
+        if data.get('prior_action'):
+            first += ' Prior action (do not replay): ' + data['prior_action']
+        if data.get('follow_through'):
+            second += ' Show: ' + data['follow_through']
+        else:
+            second += ' Show the same object, the attempted action and its outcome before the reaction.'
     first += ' No on-screen text or subtitles.'
     second += ' No on-screen text or subtitles.'
     if not all(0 < len(s) <= 512 for s in (first, second)):
