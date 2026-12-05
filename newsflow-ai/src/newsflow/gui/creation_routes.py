@@ -45,16 +45,33 @@ def topic_inspiration(request_id):
 
 @router.post('/api/image-studio/topic')
 def suggest_image_topic(request: Request, request_id: str = Form(pattern=r'^[a-f0-9]{32}$'),
-                        consent: bool = Form(False)):
+                        consent: bool = Form(False), review_token: str = Form('')):
     from newsflow.character.schema import CharacterError
-    from newsflow.intelligence.api_settings import read_api_settings
+    from newsflow.intelligence.api_settings import read_api_settings, image_topic_consent, image_topic_review
     from newsflow.intelligence.provider import Options
     if not consent:
         raise HTTPException(422, 'Claude 주제 생성 요청을 확인하세요.')
     ai = getattr(request.app.state, 'character_authoring', None)
     if ai is None:
         raise HTTPException(409, '설정에서 Claude API 연결을 확인하세요.')
-    model = read_api_settings(request.app.state.sessions, 'claude_api').model
+    sessions = request.app.state.sessions
+    settings = read_api_settings(sessions, 'claude_api')
+    model = settings.model
+    identifier = 'image-topic:' + request_id
+    from sqlalchemy import select
+    from newsflow.db.models import APIRequestReservation
+    with sessions() as session:
+        pending = list(session.scalars(select(APIRequestReservation).where(
+            APIRequestReservation.provider=='claude_api',APIRequestReservation.status.in_(('unknown','reserved')))))
+        review = image_topic_review(session,settings,pending,identifier)
+    if review and review['token'] != review_token:
+        return JSONResponse({'detail':f"이전 Claude 요청의 청구 여부가 미확인입니다(최대 US${review['previous']}). 이번 주제 1개는 별도로 최대 US${review['upper']}입니다.",
+                             'review_token':review['token']},status_code=409)
+    if review_token and not review:
+        raise HTTPException(409,'Claude 요청 상태가 바뀌었습니다. 주제 생성을 다시 선택하세요.')
+    if any(r.status=='reserved' for r in pending):
+        raise HTTPException(409,'다른 Claude 작업이 진행 중입니다. 해당 작업이 끝난 뒤 주제를 생성할 수 있습니다.')
+    scope = image_topic_consent.set((identifier,review_token) if review_token else None)
     try:
         result = ai.generate(TOPIC_BRIEF, topic_inspiration(request_id), ImageTopic,
                              Options(model=model, max_tokens=400, timeout=60), provider='claude_api',
@@ -63,6 +80,8 @@ def suggest_image_topic(request: Request, request_id: str = Form(pattern=r'^[a-f
         message = {'budget': 'Claude 사용 설정 및 기존 요청 상태를 확인하세요.',
                    'provider': 'Claude 연결 상태와 모델을 확인하세요.'}.get(exc.code, 'Claude 주제를 받지 못했습니다.')
         raise HTTPException(409, message) from None
+    finally:
+        image_topic_consent.reset(scope)
     return {'topic': result.topic}
 
 

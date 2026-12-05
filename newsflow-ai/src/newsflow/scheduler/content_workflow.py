@@ -362,6 +362,66 @@ class ContentWorkflow:
                 raise WorkflowError("예약 제작 기록을 확인하세요.")
             return deepcopy(row.options["content_workflow"])
 
+    def allocate_completed_analysis(self, run_id):
+        """Move only verified, unused source-analysis allowances into this run's video envelope."""
+        from sqlalchemy import select
+        from newsflow.db.models import APIRequestReservation, AppSetting, ProductionSchedule
+        from newsflow.intelligence.api_settings import APIBudgetService
+        with self.sessions.begin() as session:
+            session.connection().exec_driver_sql('BEGIN IMMEDIATE')
+            run = session.get(ScheduledRun,run_id)
+            policy = validate_authorization(session.get(ProductionSchedule,run.schedule_id),run)
+            flow = deepcopy(run.options['content_workflow'])
+            artifacts = flow['artifacts']
+            if (run.status not in {'interrupted','running'} or flow['mode'] != 'trend_shorts'
+                    or flow['state'] != 'ready' or stages_for(flow)[flow['stage']] != 'wait_video'
+                    or not flow.get('image_first_enabled') or flow.get('analysis_settlement')
+                    or not artifacts.get('narration_audio') or not artifacts.get('creative_ideas')):
+                return False
+            video = artifacts['video']
+            prepared = artifacts['prepare_video']
+            journal = session.get(AppSetting,'trend.videos:'+run_id)
+            if not journal:
+                return False
+            data = json.loads(journal.value)
+            if (video.get('image_first_run_id') != run_id or prepared['plan_id'] != video['plan_id']
+                    or data['model'] != policy['image_first_video_model']
+                    or data['plan_hash'] != artifacts['narration_audio']['plan_hash']
+                    or data['limit'] != video['video_reserve_usd'] or data.get('authoring_credit_used')
+                    or any(s.get('attempts') or s['state'] not in {'pending','downloaded'} for s in data['scenes'])
+                    or not any(s['state']=='pending' for s in data['scenes'])):
+                return False
+            savings = {}
+            for stage in ('reference_analysis','creative_ideas'):
+                if (artifacts[stage].get('video_id') != policy.get('reference_video_id')
+                        or stage in flow.get('authoring_repairs',{})):
+                    return False
+                identifier = authoring_request_id(run_id,stage)
+                r = session.scalar(select(APIRequestReservation).where(APIRequestReservation.request_id==identifier))
+                if (not r or r.status!='success' or not r.finished_at or r.test_only or r.kind!='script'
+                        or r.provider!=policy['analysis_provider'] or r.model!=policy['analysis_model']
+                        or r.estimated_usd is None or any(type(r.usage.get(k)) is not int or r.usage[k]<0
+                            for k in ('prompt_tokens','completion_tokens','search_calls'))
+                        or APIBudgetService._cost(r.usage,r.prices) != amount(r.estimated_usd)
+                        or APIBudgetService._cost(r.bounds,r.prices) != amount(r.reserved_usd)):
+                    return False
+                savings[identifier] = str(max(Decimal(0),amount(r.reserved_usd)-amount(r.estimated_usd)))
+            credit = sum(map(amount,savings.values()))
+            reserved = amount(flow['reserved'])
+            if (not credit or reserved > amount(policy['limit'])
+                    or amount(prepared['total']) + credit + amount(flow.get('prior_exposure','0')) > reserved):
+                return False
+            flow['analysis_settlement'] = savings
+            data['limit'] = video['video_reserve_usd'] = prepared['video_reserve_usd'] = str(amount(data['limit'])+credit)
+            prepared['total'] = str(amount(prepared['total'])+credit)
+            journal.value = json.dumps(data)
+            run.options = {**run.options,'content_workflow':flow}
+            if run.status=='interrupted':
+                run.status='dispatching'
+            run.updated_at,run.revision = utcnow(),run.revision+1
+            run.message = '완료한 분석의 사용량을 정산해 남은 장면을 진행합니다.'
+            return True
+
     def recover_saved_candidate_review(self, run_id):
         """Revalidate the exact first response against the saved candidates, without a provider call."""
         from sqlalchemy import select
@@ -486,6 +546,10 @@ class ContentWorkflow:
         context = deepcopy(snapshot)
         polled = None
         if stage == 'wait_video':
+            if (snapshot['mode'] == 'trend_shorts' and snapshot.get('image_first_enabled')
+                    and snapshot['artifacts'].get('creative_ideas') and not snapshot.get('analysis_settlement')
+                    and self.allocate_completed_analysis(run_id)):
+                return 'ready'
             polled = self.adapter.poll_video(context)
             if not isinstance(polled, dict):
                 raise WorkflowError('영상 진행 상태를 확인하세요.')

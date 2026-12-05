@@ -15,6 +15,7 @@ import hashlib
 import json
 import re
 import uuid
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_UP, Decimal, InvalidOperation
@@ -421,6 +422,29 @@ def _card_unknown_review(session, settings, rows, context):
     return {"token": token, "requests": [r.request_id for r in unknown], "ids": {r.id for r in unknown}}
 
 
+image_topic_consent = ContextVar('image_topic_consent', default=None)
+
+
+def image_topic_review(session, settings, rows, request_id):
+    """Review one new topic separately from completed, uncertain trend-script receipts."""
+    from .api_providers import MAX_REQUEST_BYTES
+    if settings.provider != 'claude_api' or not re.fullmatch(r'image-topic:[0-9a-f]{32}',request_id):
+        return None
+    unresolved = [r for r in rows if r.status in {'unknown','reserved'}]
+    if not unresolved or any(r.status != 'unknown' or not r.finished_at or r.test_only or r.kind != 'script'
+            or not re.fullmatch(r'[0-9a-f]{32}',r.request_id)
+            or r.model != settings.model or r.provider != settings.provider for r in unresolved):
+        return None
+    upper = APIBudgetService._cost({'prompt_tokens':MAX_REQUEST_BYTES,'completion_tokens':400,'search_calls':0},_prices(settings))
+    if not 0 < upper <= settings.request_limit_usd:
+        return None
+    context = {'scope':'image_topic_once','model':settings.model,'id':request_id,'upper':str(upper),
+               'previous':sorted(_unknown_fingerprint(r) for r in unresolved)}
+    token = hashlib.sha256(json.dumps(context,sort_keys=True).encode()).hexdigest()
+    return {'token':token,'upper':str(upper),'previous':str(sum(Decimal(r.reserved_usd) for r in unresolved)),
+            'ids':{r.id for r in unresolved}}
+
+
 def _limit_reasons(settings: APISettings, rows: list[APIRequestReservation], now: datetime, *,
                    capability: str = "search", acknowledged: set[str] | None = None,
                    script_exception: bool = False, rejected: set[str] | None = None,
@@ -707,6 +731,13 @@ class APIBudgetService:
                 if continued:
                     character_ids.update(continued)
                     bounds['reviewed_prior_ids'] = sorted(continued)
+                topic = image_topic_consent.get()
+                if topic and topic[0] == request_id and kind == 'script' and max_output_tokens == 400 and not max_search_calls:
+                    review = image_topic_review(session, settings, rows, request_id)
+                    if not review or review['token'] != topic[1] or upper != Decimal(review['upper']):
+                        raise APISettingsError('주제 생성 견적이나 이전 요청 상태가 달라졌습니다.')
+                    character_ids.update(review['ids'])
+                    bounds['image_topic_review'] = sorted(review['ids'])
                 grant = _value(session, 'trend.review-once:' + request_id)
                 if grant:
                     from newsflow.scheduler.content_workflow import approved_review_prior

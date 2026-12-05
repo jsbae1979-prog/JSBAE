@@ -33,6 +33,9 @@ export default function ImageStudio({
   const [preparing, setPreparing] = useState(false);
   const [prepareError, setPrepareError] = useState("");
   const prepareLock = useRef(false);
+  const [topicBusy, setTopicBusy] = useState(false);
+  const [topicNote, setTopicNote] = useState("");
+  const [topicReview, setTopicReview] = useState<{id:string, token:string} | null>(null);
   const [newMode, setNewMode] = useState(false);
   const [imageText, setImageText] = useState("");
   const [preview, setPreview] = useState<Item | null>(null);
@@ -59,9 +62,31 @@ export default function ImageStudio({
     if (fresh) { setId(fresh.id); setNewMode(false); }
   }, [drafts, newMode]);
   function startNew() {
+    setTopicReview(null); setTopicNote("");
     knownIds.current = new Set(drafts.map(x => x.id));
     setNewMode(true); setId(null); setPrompt(""); setImageText(""); setTextMode("auto"); setPreview(null); setPrepareError("");
     promptInput.current?.focus();
+  }
+  async function suggestTopic() {
+    if (prepareLock.current || !c.view?.commandsAvailable || !c.view.csrfToken) return;
+    const original = prompt;
+    prepareLock.current = true; setPreparing(true); setTopicBusy(true); setTopicNote("");
+    try {
+      const id = topicReview?.id ?? crypto.randomUUID().replaceAll("-", "");
+      const response = await fetch("/api/image-studio/topic", {method:"POST", credentials:"same-origin",
+        headers:{Accept:"application/json"}, body:new URLSearchParams({csrf_token:c.view.csrfToken,
+          request_id:id, consent:"true", review_token:topicReview?.token ?? ""})});
+      const data = await response.json();
+      if (response.status === 409 && typeof data.review_token === "string") {
+        setTopicReview({id,token:data.review_token}); setTopicNote(data.detail); return;
+      }
+      setTopicReview(null);
+      if (!response.ok || typeof data.topic !== "string" || !data.topic.trim())
+        throw new Error(typeof data.detail === "string" ? data.detail : "Claude 주제 생성 상태를 확인하세요.");
+      setPrompt(current => current === original ? data.topic : current);
+    } catch (error) {
+      setTopicNote(error instanceof Error ? error.message : "Claude 주제를 받지 못했습니다.");
+    } finally { prepareLock.current=false; setPreparing(false); setTopicBusy(false); }
   }
   const styles = [
       "3D 애니메이션",
@@ -100,7 +125,13 @@ export default function ImageStudio({
       <div className="core-image-grid">
         <div className="core-image-input">
           {tabs}
-          <Panel title="이미지 주제 입력" tools={<button type="button" disabled={preparing} onClick={startNew}>새로 만들기</button>}>
+          <Panel title="이미지 주제 입력" tools={<>
+            <button type="button" disabled={preparing || !c.view?.csrfToken || !c.view.commandsAvailable}
+              onClick={suggestTopic} title="연결된 Claude로 주제 1개 생성 · API 사용료 발생">
+              {topicBusy ? "Claude 생성 중…" : topicReview ? "확인 · 주제 1개 생성" : "AI 주제 무작위 · Claude"}
+            </button>
+            <button type="button" disabled={preparing} onClick={startNew}>새로 만들기</button></>}>
+            {topicNote && <p role="status">{topicNote}</p>}
             <label>
               프롬프트
               <textarea
