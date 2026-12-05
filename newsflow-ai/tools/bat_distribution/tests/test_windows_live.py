@@ -138,3 +138,77 @@ def test_distributable_without_external_harness_remains_inert(tmp_path):
     external = root.parent / 'validation-launch.json'
     external.rename(root / 'app/validation-launch.json')
     assert contract_entry.main(['start', str(root)]) == 2
+
+
+def test_private_browser_reopen_claim_expires_and_preserves_current_work():
+    from newsflow.distribution.local_access import LaunchSession
+    now = [0]
+    session = LaunchSession(18768, clock=lambda: now[0])
+    def claim(url):
+        return session.claim(url.split('#')[1])
+    original = claim(session.launch_url())
+    now[0] = 900
+    expired_url = session.reopen_url()
+    now[0] += 121
+    assert claim(expired_url) is None
+    fresh = session.reopen_url()
+    assert claim(fresh) == original
+    assert claim(fresh) is None
+    now[0] = 12 * 3600 + 1
+    fresh = session.reopen_url()
+    assert not session.valid_cookie(f'{session.cookie_name}={original}')
+    assert claim(fresh) not in (None, original)
+
+
+@pytest.mark.skipif(__import__('sys').platform != 'win32', reason='Windows PID and named event')
+def test_windows_recovers_exited_process_and_reopens_only_live_owner(tmp_path, monkeypatch):
+    import os
+    import subprocess
+    import sys
+    import win32api
+    import win32event
+    from dataclasses import asdict
+    from datetime import datetime, timedelta
+    from uuid import uuid4
+
+    installation = uuid4().hex
+    handle = win32api.OpenProcess(0x1000, False, os.getpid())
+    try:
+        identity = live._identity(handle, os.getpid(), installation, uuid4().hex * 2)
+    finally:
+        handle.Close()
+    plan = SimpleNamespace(program=tmp_path, profile=tmp_path, owner_sid=identity.owner_sid,
+                           installation_id=installation)
+    marker = tmp_path / 'bat-session.private.json'
+    backup = tmp_path / 'bat-session.previous.private.json'
+    # Only the expected executable path is mapped to the real interpreter in this test.
+    canonical = live.ordinary_absolute
+    interpreter = identity.executable
+    monkeypatch.setattr(live, 'ordinary_absolute', lambda p:
+                        tmp_path / 'app/runtime/python.exe' if p == interpreter else canonical(p))
+    identity = replace(identity, executable=tmp_path / 'app/runtime/python.exe')
+    def save(record):
+        live._atomic(marker, dict(asdict(record), executable=str(record.executable)))
+    save(identity)
+    event = win32event.CreateEvent(None, False, False, live._window_event_name(identity))
+    try:
+        live._request_existing_window(plan)
+        assert win32event.WaitForSingleObject(event, 0) == win32event.WAIT_OBJECT_0
+        with pytest.raises(Blocked, match='still-running'):
+            live._archive_ended_session(plan, marker)
+    finally:
+        event.Close()
+    with pytest.raises(Blocked, match='not-owned-session'):
+        live._archive_ended_session(SimpleNamespace(**{**vars(plan), 'installation_id': uuid4().hex}), marker)
+    assert marker.is_file() and not backup.exists()
+    save(replace(identity, creation_id=(datetime.fromisoformat(identity.creation_id)-timedelta(days=1)).isoformat()))
+    live._archive_ended_session(plan, marker)
+    assert backup.is_file() and not marker.exists()
+    with subprocess.Popen([sys.executable, '-c', 'pass']) as child:
+        pid = child.pid
+        child.wait(timeout=15)
+    del child
+    save(replace(identity, pid=pid))
+    original = marker.read_bytes()
+    live._archive_ended_session(plan, marker)
+    assert backup.read_bytes() == original and not marker.exists()

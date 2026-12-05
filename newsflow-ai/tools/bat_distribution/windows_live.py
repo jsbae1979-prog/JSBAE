@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import secrets
 import sys
 import threading
@@ -85,12 +86,15 @@ def bootstrap(config):
 
 
 def _atomic(path, data):
-    temporary = path.with_suffix(path.suffix + '.new')
-    with temporary.open('x', encoding='utf-8') as stream:
-        json.dump(data, stream, ensure_ascii=False)
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.replace(temporary, path)
+    temporary = path.with_name(path.name + '.' + secrets.token_hex(12) + '.new')
+    try:
+        with temporary.open('x', encoding='utf-8') as stream:
+            json.dump(data, stream, ensure_ascii=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def _read_session(profile):
@@ -165,14 +169,76 @@ class WindowsStart:
         private_directory(path)
 
     def reserve_exclusive(self, host, port):
-        from newsflow.runtime import reserve_socket
+        from newsflow.runtime import PortInUseError, reserve_socket
         class Lease:
             def __init__(self):
                 self.host, self.port = host, port
-                self.socket = reserve_socket(host, port)
+                try:
+                    self.socket = reserve_socket(host, port)
+                except PortInUseError as error:
+                    raise OSError('fixed-loopback-port-in-use') from error
             def close(self):
                 self.socket.close()
         return Lease()
+
+
+def _recorded_process(plan):
+    """Return this installation's live identity, or None for a demonstrably old PID."""
+    from datetime import datetime
+    import pywintypes
+    import win32api
+    import win32process
+    record = _read_session(plan.profile)
+    if (record.owner_sid != plan.owner_sid or record.installation_id != plan.installation_id
+            or ordinary_absolute(record.executable) != plan.program / 'app/runtime/python.exe'
+            or type(record.pid) is not int or record.pid <= 0
+            or not isinstance(record.creation_id, str) or not record.creation_id
+            or not re.fullmatch('[0-9a-f]{64}', record.session_nonce)):
+        raise Blocked('not-owned-session')
+    recorded_time = datetime.fromisoformat(record.creation_id)
+    if recorded_time.tzinfo is None:
+        raise Blocked('invalid-process-creation-time')
+    try:
+        handle = win32api.OpenProcess(0x1000, False, record.pid)
+    except pywintypes.error as error:
+        if error.winerror == 87:  # ERROR_INVALID_PARAMETER: this PID no longer exists.
+            return None
+        raise
+    try:
+        created = win32process.GetProcessTimes(handle)['CreationTime']
+        if created != recorded_time:
+            return None
+        if _identity(handle, record.pid, record.installation_id, record.session_nonce) != record:
+            raise Blocked('process-identity-changed')
+        return record
+    finally:
+        handle.Close()
+
+
+def _archive_ended_session(plan, marker):
+    # Called only while holding the exclusive port and the private profile lock.
+    if _recorded_process(plan) is not None:
+        raise Blocked('owned-session-still-running')
+    backup = ordinary_absolute(plan.profile / 'bat-session.previous.private.json')
+    os.replace(marker, backup)
+
+
+def _window_event_name(identity):
+    return 'Local\\NewsFlow.Window.' + identity.installation_id + '.' + identity.session_nonce
+
+
+def _request_existing_window(plan):
+    import win32con
+    import win32event
+    record = _recorded_process(plan)
+    if record is None:
+        raise Blocked('port-unavailable-no-fallback')
+    # Only the running launcher owns this per-session native event.
+    event = win32event.OpenEvent(win32con.EVENT_MODIFY_STATE, False, _window_event_name(record))
+    try:
+        win32event.SetEvent(event)
+    finally:
+        event.Close()
 
 
 class SyntheticRequests:
@@ -403,7 +469,16 @@ def start(config, plan):
     from newsflow.config import Settings
     from newsflow.distribution.local_access import LaunchSession, LocalAccess
     import win32api
-    lease = prepare_start(plan, WindowsStart())
+    import win32event
+    operating = config.profile_kind in {'restored-local-operation', 'portable-local-operation'}
+    try:
+        lease = prepare_start(plan, WindowsStart())
+    except Blocked as error:
+        if str(error) != 'port-unavailable-no-fallback' or not (operating and config.open_browser):
+            raise
+        _request_existing_window(plan)
+        print('Existing NewsFlow session requested to reopen its window.', flush=True)
+        return 0
     marker = config.profile / 'bat-session.private.json'
     bootstrap_file = config.profile / 'browser-launch.private.json'
     clean = False
@@ -411,7 +486,9 @@ def start(config, plan):
     try:
         with FileLock(str(config.profile / 'desktop.lock')).acquire(timeout=0):
             if marker.exists():
-                raise Blocked('owned-session-unresolved-no-retry')
+                if not operating:
+                    raise Blocked('owned-session-unresolved-no-retry')
+                _archive_ended_session(plan, marker)
             trial_policy = active_character_trial_policy(config, character_trial_policy(config))
             trial_unknowns = character_trial_unknowns(config) if trial_policy is not None else None
             story_policy = character_story_policy(config)
@@ -613,6 +690,8 @@ def start(config, plan):
                                 lambda: setattr(server, 'should_exit', True),
                                 stop_notice=browser_stop_notice.stop_accepted)
             server.config.app = protected
+            window_event = (win32event.CreateEvent(None, False, False, _window_event_name(identity))
+                            if operating and config.open_browser else None)
             _atomic(marker, {'pid': identity.pid, 'creation_id': identity.creation_id,
                 'owner_sid': identity.owner_sid, 'executable': str(identity.executable),
                 'installation_id': identity.installation_id, 'session_nonce': identity.session_nonce})
@@ -626,6 +705,12 @@ def start(config, plan):
                         opened = open_chrome_session(session.launch_url())
                         _atomic(config.profile / 'browser-open-result.json',
                                 {'requested': True, 'accepted': opened, 'browser': 'chrome'})
+                    while window_event is not None and not server.should_exit:
+                        if win32event.WaitForSingleObject(window_event, 500) == win32event.WAIT_OBJECT_0:
+                            if not server.should_exit:
+                                opened = open_chrome_session(session.reopen_url())
+                                _atomic(config.profile / 'browser-open-result.json',
+                                        {'requested': True, 'accepted': opened, 'browser': 'chrome'})
             thread = threading.Thread(target=ready, daemon=True)
             thread.start()
             phase = 'serve'
