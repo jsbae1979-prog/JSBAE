@@ -228,7 +228,8 @@ def _usage(rows: list[APIRequestReservation], now: datetime) -> dict:
     return {
         "calls": len(current), "held_usd": str(sum((Decimal(row.reserved_usd) for row in current), Decimal(0))),
         "estimated_usd": str(sum((Decimal(row.estimated_usd or "0") for row in current), Decimal(0))),
-        "reported_usd": str(sum((Decimal(row.estimated_usd or "0") for row in current), Decimal(0))),
+        "reported_usd": str(sum((Decimal(row.estimated_usd or "0") for row in current
+                                 if (row.usage or {}).get('accounting') != 'estimated_duration_bound'), Decimal(0))),
         "pending": sum(row.status == "reserved" for row in rows),
         "unknown": sum(row.status == "unknown" for row in rows),
         "test_calls": sum(row.test_only for row in current), "vendor_billing": "NOT VERIFIED",
@@ -616,6 +617,11 @@ class APIBudgetService:
                              max_output_tokens=max_output_tokens, key_store=key_store,
                              episode_review=story_review)
 
+    def reserve_episode_story_cost(self, *, provider, request_id, model, max_output_tokens, key_store, cost_review, operation, story_review=None):
+        return self._reserve(provider=provider, request_id=request_id, kind='script', model=model,
+                             max_output_tokens=max_output_tokens, key_store=key_store,
+                             episode_cost_review=cost_review, character_operation=operation, episode_review=story_review)
+
     def reserve_first_search(self, *, provider: str, model: str, authentication_at: str,
                              key_store, consent: bool, max_cost_usd: str | None = None) -> Reservation:
         """One explicitly approved bootstrap request per authentication.
@@ -639,11 +645,11 @@ class APIBudgetService:
     def _reserve(self, *, provider: str, request_id: str, kind: str, model: str, max_input_tokens: int | None = None,
                  max_output_tokens: int, key_store, max_search_calls: int = 0,
                  first_search_authentication: str | None = None, card_review_token: str = "", episode_review=None,
-                 character_operation=None, posting_copy=False) -> Reservation:
+                 character_operation=None, posting_copy=False, episode_cost_review=None) -> Reservation:
         _provider(provider)
         if kind not in ("search", "analysis", "script") or not re.fullmatch(r"[A-Za-z0-9:._-]{1,128}", request_id):
             raise APISettingsError("API 요청 식별자와 작업 유형을 확인하세요.")
-        for value, lower, upper in ((max_output_tokens, 1, 100_000),
+        for value, lower, upper in ((max_output_tokens, 1, 128_000 if model == 'claude-sonnet-4-6' else 100_000),
                                     (max_search_calls, 0, 1)):
             if type(value) is not int or not lower <= value <= upper:
                 raise APISettingsError("API 요청의 토큰·검색 상한이 불명확하여 차단합니다.")
@@ -668,6 +674,8 @@ class APIBudgetService:
             key = key_store.status() if key_store is not None else {"configured": False}
             reasons = _reasons(settings, key, kind, now, fake=self.test_only,
                                first_search=first_search_authentication is not None)
+            if episode_cost_review is not None:
+                reasons = [reason for reason in reasons if reason != '1회 실행 비용 한도 필요']
             if reasons:
                 raise APISettingsError(" / ".join(reasons))
             from .api_providers import MAX_CURATION_REQUEST_BYTES, MAX_REQUEST_BYTES
@@ -678,7 +686,11 @@ class APIBudgetService:
             prices = _prices(settings)
             upper = self._cost({"prompt_tokens": input_bound, "completion_tokens": max_output_tokens,
                                 "search_calls": max_search_calls}, prices)
-            if upper > settings.request_limit_usd:
+            if episode_cost_review is not None:
+                from newsflow.character.story_cost import consume
+                consume(self,settings,episode_cost_review,request_id=request_id,kind=kind,
+                        model=model,max_output_tokens=max_output_tokens)
+            if episode_cost_review is None and upper > settings.request_limit_usd:
                 raise APISettingsError("이번 요청의 입력·출력·검색 상한이 1회 실행 비용 한도를 넘습니다.")
             bounds = {"accounting": "per_execution", "prompt_tokens": input_bound,
                       "completion_tokens": max_output_tokens, "search_calls": max_search_calls,
@@ -738,6 +750,10 @@ class APIBudgetService:
                                         model=model, status="reserved", reserved_usd=str(upper), bounds=bounds,
                                         prices=prices, usage={}, test_only=self.test_only, created_at=now)
             session.add(row)
+            if episode_cost_review is not None:
+                session.add(AuditLog(level='info',event='api_character_story_cost_approved',message=json.dumps({
+                    'scope':'one_character_story','request_id':request_id,'model':model,
+                    'estimated_max_usd':str(upper)},separators=(',',':'))))
             if analysis_ids:
                 session.add(AuditLog(level="info", event="api_news_analysis_scope", message=json.dumps({
                     "scope": "new_news_analysis_only", "request_id": request_id,

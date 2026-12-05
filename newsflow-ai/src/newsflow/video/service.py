@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
+import sqlite3
+import time
+from contextlib import closing
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict
 from pathlib import Path
-from tempfile import TemporaryDirectory
-from threading import Event, Lock
+from tempfile import TemporaryDirectory, NamedTemporaryFile
+from threading import Event, Lock, Thread
 from uuid import uuid4
 
 from filelock import FileLock, Timeout
@@ -50,8 +54,58 @@ def file_sha256(path: Path) -> str:
             digest.update(block)
     return digest.hexdigest()
 
+
+def _export_final_video(source: Path, destination: Path, expected_hash: str | None = None) -> bool:
+    """Copy a completed file atomically, without overwriting another file."""
+    if source.is_symlink() or not source.is_file():
+        return False
+    source_hash = file_sha256(source)
+    if expected_hash is not None and source_hash != expected_hash:
+        return False
+    if destination.exists():
+        return destination.is_file() and not destination.is_symlink() and file_sha256(destination) == source_hash
+    temp_path = None
+    try:
+        with NamedTemporaryFile(prefix='.newsflow-', suffix='.tmp', dir=destination.parent, delete=False) as out:
+            temp_path = Path(out.name)
+            with source.open('rb') as inp:
+                shutil.copyfileobj(inp, out, 1024 * 1024)
+            out.flush()
+            os.fsync(out.fileno())
+        if file_sha256(temp_path) != source_hash:
+            return False
+        try:
+            os.link(temp_path, destination)
+        except FileExistsError:
+            return destination.is_file() and file_sha256(destination) == source_hash
+        return True
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
+
 class VideoError(Exception):
     pass
+
+
+def composition_scenes(draft, image_first):
+    render_scenes = draft.content["scenes"]
+    if 'location_captions' in image_first:
+        labels = image_first['location_captions']
+        if ((draft.sources or {}).get('origin') != 'original_trend_story'
+                or not isinstance(labels, list) or len(labels) != len(render_scenes)
+                or any(not isinstance(line, str) or len(line) > 24 for line in labels)):
+            raise VideoError('장소 전환 자막을 확인하세요.')
+        render_scenes = [{**scene, 'location_caption': label}
+                         for scene, label in zip(render_scenes, labels, strict=True)]
+    if 'post_captions' in image_first:
+        captions = image_first['post_captions']
+        if ((draft.sources or {}).get('origin') != 'original_trend_story'
+                or not isinstance(captions, list) or len(captions) != len(render_scenes)
+                or any(not isinstance(line, str) or len(line) > 100 for line in captions)):
+            raise VideoError("장면별 합성 자막을 확인하세요.")
+        render_scenes = [{**scene, 'caption': scene['caption'] or line}
+                         for scene, line in zip(render_scenes, captions, strict=True)]
+    return render_scenes
 
 
 class RenderBusy(VideoError):
@@ -84,6 +138,98 @@ class VideoCoordinator:
         self.control = Lock()
         self.active_job_id: int | None = None
         self.job_cancel: Event | None = None
+        # This PC's Synology folder is a user-selected export destination.
+        # The production root check keeps other installations and tests isolated.
+        self._codex_stop = Event()
+        self._codex_thread = None
+        if os.name == 'nt' and self.root == Path(r'D:\NewsFlowAI_Data').resolve():
+            self._codex_thread = Thread(target=self._codex_export_loop, name='newsflow-codex-export', daemon=True)
+            self._codex_thread.start()
+
+    def _codex_export_loop(self, target_root=Path(r'D:\SynologyDrive\CODEX')) -> None:
+        journal = self.root / 'codex-export-receipts.sqlite3'
+        while not self._codex_stop.is_set():
+            try:
+                with closing(sqlite3.connect(journal)) as receipts:
+                    receipts.execute('CREATE TABLE IF NOT EXISTS policy (id INTEGER PRIMARY KEY, since INTEGER NOT NULL)')
+                    receipts.execute('CREATE TABLE IF NOT EXISTS exports (name TEXT, digest TEXT, PRIMARY KEY(name,digest))')
+                    receipts.execute('INSERT OR IGNORE INTO policy VALUES (1,?)', (time.time_ns(),))
+                    receipts.commit()
+                    since = receipts.execute('SELECT since FROM policy WHERE id=1').fetchone()[0]
+                    if not target_root.is_dir():
+                        self._codex_stop.wait(30)
+                        continue
+                    destination = target_root / 'NewsFlowAI 영상'
+                    with self.sessions() as session:
+                        names = list(session.scalars(select(RenderJob.output_name).where(RenderJob.status == 'success')))
+                        motion_results = list(session.scalars(select(IntelligenceRun.result).where(
+                            IntelligenceRun.kind == 'image_motion', IntelligenceRun.status == 'success')))
+                    items = [(self.outputs / name, name, None) for name in names
+                             if isinstance(name, str) and re.fullmatch(r'video-[a-f0-9]{32}\.mp4', name)]
+                    for result in motion_results:
+                        if not isinstance(result, dict):
+                            continue
+                        name, digest = result.get('file', ''), result.get('sha256', '')
+                        if (isinstance(name, str) and isinstance(digest, str)
+                                and re.fullmatch(r'[a-f0-9]{32}\.mp4', name)
+                                and re.fullmatch(r'[a-f0-9]{64}', digest)):
+                            items.append((self.root / 'image-motion' / name, 'image-motion-' + name, digest))
+                    character = self.root / 'character'
+                    if character.is_dir():
+                        for review in character.glob('*/review.json'):
+                            if not re.fullmatch(r'[a-f0-9]{32}', review.parent.name) or review.is_symlink():
+                                continue
+                            try:
+                                output = json.loads(review.read_text(encoding='utf-8')).get('output', {})
+                                digest = output.get('sha256', '')
+                                if output.get('file') == 'final.mp4' and re.fullmatch(r'[a-f0-9]{64}', digest):
+                                    items.append((review.parent / 'final.mp4', 'character-' + review.parent.name + '.mp4', digest))
+                            except (OSError, ValueError, TypeError):
+                                continue
+                    # A single verified image-to-video clip is already playable before optional final composition.
+                    for record in character.glob('*/jobs.json'):
+                        if not re.fullmatch(r'[a-f0-9]{32}', record.parent.name) or record.is_symlink():
+                            continue
+                        try:
+                            if record.stat().st_mtime_ns <= since:
+                                continue
+                            job = json.loads(record.read_text(encoding='utf-8'))
+                            clips = job.get('scenes') or []
+                            if (type(job.get('image_draft_id')) is not int or not job.get('direct_video')
+                                    or job.get('state') not in {'clips_review', 'completed'} or len(clips) != 1):
+                                continue
+                            clip = clips[0]
+                            filename, checksum = clip.get('file',''), clip.get('sha256','')
+                            if (clip.get('state') == 'downloaded' and re.fullmatch(r'scene-1(?:-t[0-9]+)?\\.mp4', filename)
+                                    and re.fullmatch(r'[a-f0-9]{64}', checksum)):
+                                items.append((record.parent / filename, 'image-video-'+record.parent.name+'.mp4', checksum))
+                                items = [item for item in items if item[1] != 'character-'+record.parent.name+'.mp4']
+                        except (OSError, ValueError, TypeError, AttributeError):
+                            continue
+                    for source, name, expected in items:
+                        if self._codex_stop.is_set():
+                            break
+                        try:
+                            if not source.is_file() or source.is_symlink():
+                                continue
+                            st = source.stat()
+                            if st.st_mtime_ns <= since:
+                                continue
+                            marker = (name, expected or '')
+                            if not receipts.execute('SELECT 1 FROM exports WHERE name=? AND digest=?', marker).fetchone():
+                                destination.mkdir(exist_ok=True)
+                                exported = _export_final_video(source, destination / name, expected)
+                                if not exported and expected and (destination / name).exists():
+                                    versioned = f'{Path(name).stem}-{expected[:12]}.mp4'
+                                    exported = _export_final_video(source, destination / versioned, expected)
+                                if exported:
+                                    receipts.execute('INSERT OR IGNORE INTO exports VALUES (?,?)', marker)
+                                    receipts.commit()
+                        except OSError:
+                            logging.getLogger(__name__).warning('CODEX 영상 복사에 실패했습니다. 다음 확인 때 다시 시도합니다.')
+            except Exception:
+                logging.getLogger(__name__).exception('CODEX 영상 보관 상태를 확인하지 못했습니다.')
+            self._codex_stop.wait(30)
 
     def assets_list(self) -> list[str]:
         return sorted(
@@ -108,8 +254,12 @@ class VideoCoordinator:
         return path
 
     @staticmethod
-    def timings(content: dict, duration: int) -> list[tuple[int, int]]:
-        script = Script.model_validate(content)
+    def timings(content: dict, duration: int, *, trend: bool = False) -> list[tuple[int, int]]:
+        if trend:
+            from newsflow.trend.story import TrendRenderScript
+            script = TrendRenderScript.model_validate(content)
+        else:
+            script = Script.model_validate(content)
         total = sum(s.seconds for s in script.scenes)
         result, start = [], 0
         for index, scene in enumerate(script.scenes):
@@ -343,8 +493,13 @@ class VideoCoordinator:
                 from newsflow.intelligence.service import IntelligenceError, IntelligenceService
 
                 try:
-                    IntelligenceService.check_news_usage(draft.content, draft.sources)
-                except IntelligenceError:
+                    if (draft.sources or {}).get('origin') == 'original_trend_story':
+                        from newsflow.trend.storage import verified_plan
+                        if verified_plan(session, draft) is None:
+                            raise ValueError('trend story changed')
+                    else:
+                        IntelligenceService.check_news_usage(draft.content, draft.sources)
+                except (IntelligenceError, ValueError):
                     raise VideoError("미확인 사실이 포함될 수 있는 대본입니다. 뉴스 활용 수준을 확인하세요.") from None
                 if (draft.sources.get('news_usage_contract') or {}).get('narration_voice_profile'):
                     from .production_policy import check_draft
@@ -362,7 +517,7 @@ class VideoCoordinator:
                 shortform = shortform_profile(draft.sources)
                 if not allowed_duration(duration, shortform.enabled):
                     raise VideoError("15~35초 제작은 숏폼 강조로 생성한 대본을 선택하세요.")
-                times = self.timings(draft.content, duration)
+                times = self.timings(draft.content, duration, trend=(draft.sources or {}).get('origin') == 'original_trend_story')
                 if images and len(images) != len(times):
                     raise VideoError("장면별 소재 개수를 확인하세요.")
                 if clips is not None and len(clips) != len(times):
@@ -395,11 +550,15 @@ class VideoCoordinator:
                 from .ai.production import read_contract
                 strict_audio_fit = (draft.sources.get("script_method") in API_SCRIPT_METHODS or voice == "elevenlabs"
                                     or bool(ai_plan_id and read_contract(session, ai_plan_id)))
+                audio_first = bool(ai_plan_id and (read_contract(session, ai_plan_id) or {}).get('audio_first'))
+                image_first = (read_contract(session, ai_plan_id) or {}).get('image_first', {}) if ai_plan_id else {}
+                native_scene_audio = image_first.get('native_audio') is True
+                render_scenes = composition_scenes(draft, image_first)
                 plan = RenderPlan(
                     draft.content["title"],
                     [
                         ScenePlan((end - start) / 1000, s["narration"], s["caption"], effect=effect)
-                        for (start, end), s, effect in zip(times, draft.content["scenes"], effects)
+                        for (start, end), s, effect in zip(times, render_scenes, effects)
                     ],
                     [],
                     voice,
@@ -416,9 +575,11 @@ class VideoCoordinator:
                     title=draft.content["title"],
                     duration=duration,
                     snapshot={
-                        **draft.content, "draft_revision": draft.revision, "effects": list(effects),
+                        **draft.content, "scenes": render_scenes, "draft_revision": draft.revision, "effects": list(effects),
                         "news_images": image_links,
                         "shortform": asdict(shortform),
+                        **({'audio_first': True} if audio_first else {}),
+                        **({'native_scene_audio': True} if native_scene_audio else {}),
                         "speech": {"rate": speech.rate, "pause_ms": speech.pause_ms, "fit_audio": fit_audio,
                                    "strict_audio_fit": strict_audio_fit},
                         # Provenance: which reviewed AI clip (by content hash) each scene must use.
@@ -435,7 +596,7 @@ class VideoCoordinator:
                 session.add(project)
                 session.flush()
                 for index, ((start, end), scene, name, clip) in enumerate(
-                    zip(times, draft.content["scenes"], images, clips)
+                    zip(times, render_scenes, images, clips)
                 ):
                     session.add(
                         Scene(
@@ -464,7 +625,7 @@ class VideoCoordinator:
                         position_y=subtitle_y,
                         cues=[
                             {"start_ms": start, "end_ms": end, "text": s["caption"]}
-                            for (start, end), s in zip(times, draft.content["scenes"])
+                            for (start, end), s in zip(times, render_scenes)
                         ],
                     )
                 )
@@ -570,7 +731,7 @@ class VideoCoordinator:
                         image = work / f"asset-{index}.png"
                         with load_image(source_image) as asset:
                             asset.save(image, format="PNG")
-                    clip, clip_format = None, "mov"
+                    clip, clip_format, clip_duration = None, "mov", None
                     if scene.clip_name:
                         # Copy, then re-validate the copy the renderer will actually read: it must be
                         # the reviewed file (same hash) and still a valid clip.
@@ -579,18 +740,29 @@ class VideoCoordinator:
                             shutil.copyfile(self.clip_store.path(scene.clip_name), clip)
                             if expected.get(index) and file_sha256(clip) != expected[index]:
                                 raise ClipInvalidError()
-                            clip_format = probe_clip(clip)["format"]
+                            clip_info = probe_clip(clip, self.engine.ffprobe)
+                            clip_format = clip_info["format"]
+                            if project.sources.get('origin') == 'original_trend_story':
+                                clip_duration = clip_info['duration']
+                            if project.snapshot.get('native_scene_audio') is True and not clip_info.get('has_audio'):
+                                raise ClipInvalidError()
                         except (ClipInvalidError, OSError):
                             raise RenderError("AI 생성 장면 파일 검증에 실패했습니다.", kind="clip") from None
                     plans.append(
                         ScenePlan(
                             (scene.end_ms - scene.start_ms) / 1000, scene.narration, scene.caption, image,
                             clip=clip, ai_generated=bool(scene.ai_generated and clip), clip_format=clip_format,
-                            effect=effects[index],
+                            effect=effects[index], clip_duration=clip_duration,
+                            full_clip_fit=project.snapshot.get('audio_first') is True,
+                            native_audio=bool(clip and project.snapshot.get('native_scene_audio') is True),
+                            location_caption=(project.snapshot['scenes'][index].get('location_caption', '')
+                                              if project.sources.get('origin') == 'original_trend_story'
+                                              and index < len(project.snapshot.get('scenes') or []) else ''),
                         )
                     )
                 plan = RenderPlan(title, plans, source_links, voice, font_size, position_y, speech, fit_audio,
-                                  strict_audio_fit, shortform_profile(project.snapshot))
+                                  strict_audio_fit, shortform_profile(project.snapshot),
+                                  auto_story_timing=project.sources.get('origin') == 'original_trend_story')
                 result, metadata = self.engine.render(
                     plan, work, tts, lambda value: self._progress(identifier, value), cancel
                 )
@@ -759,6 +931,7 @@ class VideoCoordinator:
             pass  # Another process still owns an active render.
 
     def close(self) -> None:
+        self._codex_stop.set()
         self.cancel.set()
         with self.control:
             if self.job_cancel is not None:

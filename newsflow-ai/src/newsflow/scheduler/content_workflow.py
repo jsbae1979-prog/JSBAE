@@ -1,0 +1,435 @@
+"""Durable stage coordination for scheduled content; adapters own actual services.
+
+This module neither starts schedules nor accesses credentials or publishes posts. A
+caller must supply an already-authorized run, a scoped adapter and an existing
+ScheduledRun row. Any stage that might have been dispatched is never replayed.
+"""
+from __future__ import annotations
+
+from copy import deepcopy
+import json
+from decimal import Decimal, InvalidOperation
+from typing import Protocol
+from uuid import UUID, uuid5
+
+from newsflow.db.models import ScheduledRun, utcnow
+
+
+STAGES = {
+    "news_images": ("collect", "analyze", "prepare_images", "image_1", "image_2", "image_3", "drafts"),
+    "news_shorts": ("collect", "analyze", "script", "prepare_video", "video", "wait_video", "drafts"),
+    "trend_shorts": ("discover", "script", "prepare_video", "video", "wait_video", "drafts"),
+}
+PAID = frozenset({"analyze", "image_1", "image_2", "image_3", "script", "video", "reference_analysis", "reference_audio", "scene_directions", "creative_ideas", "candidate_drafts", "candidate_review", "timed_review"})
+PLATFORMS = frozenset({"instagram", "youtube", "tiktok"})
+
+
+def stages_for(flow: dict) -> tuple[str, ...]:
+    stages = STAGES[flow['mode']]
+    if flow['mode'] == 'trend_shorts':
+        if flow.get('restyle_source'):
+            return ('script', 'scene_directions', 'prepare_video', 'narration_audio', *stages[3:])
+        reference = (*(['reference_audio'] if flow.get('reference_audio_enabled') is True else []),
+                     *(['reference_analysis'] if flow.get('reference_analysis_enabled') is True else []))
+        return ('discover', *reference, *(['creative_ideas'] if flow.get('creative_candidates_enabled') is True else []),
+                *(['candidate_drafts', 'candidate_review'] if flow.get('independent_review_enabled') is True else []), 'script',
+                *(['scene_directions'] if flow.get('image_first_enabled') is True else []),
+                'prepare_video', *(['narration_audio'] if flow.get('audio_first_enabled') is True else []),
+                *(['timed_review'] if flow.get('timed_review_enabled') else []), *stages[3:])
+    return stages
+
+
+class WorkflowError(ValueError):
+    pass
+
+
+REPAIR_STAGES = {'reference_analysis', 'creative_ideas', 'candidate_drafts', 'candidate_review', 'timed_review'}
+
+
+def authoring_request_id(run_id, stage, repair=None):
+    origin = uuid5(UUID(run_id), stage).hex
+    if repair is None:
+        return origin
+    if stage not in REPAIR_STAGES or repair.get('stage') != stage or repair.get('original') != origin:
+        raise WorkflowError('AI 교정 작업의 원래 요청을 확인하세요.')
+    return uuid5(UUID(origin), 'schema-correction-1').hex
+
+
+class ConfirmedAuthoringFailure(Exception):
+    """A provider response was received but could not be used."""
+    def __init__(self, reason, feedback=None, candidate=None):
+        self.reason = reason if reason in {'schema', 'json', 'content', 'response', 'output_limit'} else 'response'
+        # Authoring emits a bounded list of field paths and error codes only.
+        self.feedback = deepcopy(feedback) if isinstance(feedback, list) else []
+        self.candidate = None
+        if isinstance(candidate, dict) and len(json.dumps(candidate, ensure_ascii=False).encode()) <= 65536:
+            self.candidate = candidate
+        super().__init__(self.reason)
+
+
+class Adapter(Protocol):
+    def quote(self, stage: str, context: dict) -> str: ...
+    def execute(self, stage: str, context: dict, request_id: str) -> dict: ...
+    def poll_video(self, context: dict) -> dict: ...
+
+
+def amount(value: object) -> Decimal:
+    if not isinstance(value, str) or len(value) > 24:
+        raise WorkflowError("금액을 확인하세요.")
+    try:
+        number = Decimal(value)
+    except InvalidOperation:
+        raise WorkflowError("금액을 확인하세요.") from None
+    if not number.is_finite() or number < 0 or number > Decimal("10000"):
+        raise WorkflowError("금액을 확인하세요.")
+    return number
+
+
+def make_options(mode: str, platforms: list[str], limit: str, *, authorized: bool,
+                 reference_analysis_enabled: bool = False, reference_audio_enabled: bool = False,
+                 image_first_enabled: bool = False, audio_first_enabled: bool = False,
+                 creative_candidates_enabled: bool = False, independent_review_enabled: bool = False) -> dict:
+    if authorized is not True or mode not in STAGES:
+        raise WorkflowError("자동 제작 범위를 확인하세요.")
+    if not isinstance(platforms, list) or not platforms or any(p not in PLATFORMS for p in platforms):
+        raise WorkflowError("게시 초안을 만들 플랫폼을 선택하세요.")
+    ceiling = amount(limit)
+    if ceiling <= 0:
+        raise WorkflowError("작업당 한도를 확인하세요.")
+    if type(reference_analysis_enabled) is not bool or (reference_analysis_enabled and mode != 'trend_shorts'):
+        raise WorkflowError('참고 영상 분석 설정을 확인하세요.')
+    if type(reference_audio_enabled) is not bool or (reference_audio_enabled and not reference_analysis_enabled):
+        raise WorkflowError('참고 영상 음성 전사 설정을 확인하세요.')
+    if type(image_first_enabled) is not bool or (image_first_enabled and mode != 'trend_shorts'):
+        raise WorkflowError('장면 이미지 제작 설정을 확인하세요.')
+    if type(audio_first_enabled) is not bool or (audio_first_enabled and not image_first_enabled):
+        raise WorkflowError('음성 우선 제작 설정을 확인하세요.')
+    if (type(creative_candidates_enabled) is not bool
+            or creative_candidates_enabled and not (reference_analysis_enabled and reference_audio_enabled)):
+        raise WorkflowError('참고 영상 기획 설정을 확인하세요.')
+    if type(independent_review_enabled) is not bool or (independent_review_enabled and not creative_candidates_enabled):
+        raise WorkflowError('독립 대본 평가 설정을 확인하세요.')
+    result = {"version": 1, "mode": mode, "platforms": sorted(set(platforms)),
+              "limit": str(ceiling), "reserved": "0", "stage": 0, "state": "ready", "artifacts": {}}
+    if reference_analysis_enabled:
+        result['reference_analysis_enabled'] = True
+    if reference_audio_enabled:
+        result['reference_audio_enabled'] = True
+    if image_first_enabled:
+        result['image_first_enabled'] = True
+    if audio_first_enabled:
+        result['audio_first_enabled'] = True
+    if creative_candidates_enabled:
+        result['creative_candidates_enabled'] = True
+    if independent_review_enabled:
+        result['independent_review_enabled'] = True
+    return result
+
+
+def validate_authorization(schedule, run):
+    """Require the exact saved user authorization, not arbitrary run JSON."""
+    if schedule is None or schedule.status not in {'active', 'finished'}:
+        raise WorkflowError('활성 예약을 확인하세요.')
+    policy = (schedule.options or {}).get('content_authorization')
+    saved = (run.options or {}).get('content_authorization')
+    flow = (run.options or {}).get('content_workflow')
+    if not isinstance(policy, dict) or policy != saved or not isinstance(flow, dict):
+        raise WorkflowError('예약 동의를 확인하세요.')
+    if (type(flow.get('timed_review_enabled', False)) is not bool
+            or flow.get('timed_review_enabled', False) is not policy.get('timed_review_enabled', False)
+            or (flow.get('timed_review_enabled') and not (flow.get('audio_first_enabled') and flow.get('independent_review_enabled')))):
+        raise WorkflowError('실측 음성·장면 검토 설정을 확인하세요.')
+    if (type(flow.get('auto_authoring_repair', False)) is not bool
+            or flow.get('auto_authoring_repair', False) is not policy.get('auto_authoring_repair', False)
+            or (flow.get('auto_authoring_repair') and not policy.get('independent_review_enabled'))):
+        raise WorkflowError('AI 자동 교정 설정을 확인하세요.')
+    if (flow.get('reference_analysis_enabled', False) != policy.get('reference_analysis_enabled', False)
+            or type(flow.get('reference_analysis_enabled', False)) is not bool):
+        raise WorkflowError('참고 영상 분석 설정을 확인하세요.')
+    if (flow.get('reference_audio_enabled', False) != policy.get('reference_audio_enabled', False)
+            or type(flow.get('reference_audio_enabled', False)) is not bool
+            or (flow.get('reference_audio_enabled') is True and flow.get('reference_analysis_enabled') is not True)):
+        raise WorkflowError('참고 영상 음성 전사 설정을 확인하세요.')
+    if (flow.get('image_first_enabled', False) != policy.get('image_first_enabled', False)
+            or type(flow.get('image_first_enabled', False)) is not bool
+            or (flow.get('image_first_enabled') is True and policy.get('mode') != 'trend_shorts')):
+        raise WorkflowError('장면 이미지 제작 설정을 확인하세요.')
+    if (flow.get('audio_first_enabled', False) != policy.get('audio_first_enabled', False)
+            or type(flow.get('audio_first_enabled', False)) is not bool
+            or (flow.get('audio_first_enabled') is True and policy.get('image_first_enabled') is not True)):
+        raise WorkflowError('음성 우선 제작 설정을 확인하세요.')
+    if (flow.get('creative_candidates_enabled', False) != policy.get('creative_candidates_enabled', False)
+            or type(flow.get('creative_candidates_enabled', False)) is not bool
+            or (flow.get('creative_candidates_enabled') is True and
+                (policy.get('reference_analysis_enabled') is not True or policy.get('reference_audio_enabled') is not True))):
+        raise WorkflowError('참고 영상 기획 설정을 확인하세요.')
+    if (flow.get('independent_review_enabled', False) != policy.get('independent_review_enabled', False)
+            or type(flow.get('independent_review_enabled', False)) is not bool
+            or (flow.get('independent_review_enabled') is True and policy.get('creative_candidates_enabled') is not True)):
+        raise WorkflowError('독립 대본 평가 설정을 확인하세요.')
+    platforms = policy.get('platforms')
+    mode = policy.get('mode')
+    if mode == 'news_images':
+        from newsflow.creation.catalog import validate as validate_selection
+        try:
+            selection = validate_selection('image', policy.get('image_selection'))
+        except Exception:
+            raise WorkflowError('예약된 이미지 모델을 확인하세요.') from None
+        if policy.get('image_provider') != 'openai' or selection != policy.get('image_selection'):
+            raise WorkflowError('예약된 이미지 모델을 확인하세요.')
+    elif mode in {'news_shorts', 'trend_shorts'}:
+        import re
+        voice_allowed = (policy.get('voice') == 'elevenlabs' or
+                         mode == 'trend_shorts' and policy.get('narration_enabled') is False
+                         and policy.get('voice') == 'offline-silence')
+        if (policy.get('video_provider') != 'higgsfield' or not voice_allowed
+                or not isinstance(policy.get('video_model'), str)
+                or not re.fullmatch(r'[a-z0-9][a-z0-9._-]{0,40}(/[a-z0-9][a-z0-9._-]{0,40}){1,6}',policy['video_model'])):
+            raise WorkflowError('예약된 영상 모델과 음성을 확인하세요.')
+        if mode == 'trend_shorts':
+            if flow.get('restyle_source') != policy.get('restyle_source'):
+                raise WorkflowError('원본 쇼츠 정보가 일치하지 않습니다.')
+            topic = policy.get('topic')
+            if (not isinstance(topic, str) or not 1 <= len(topic.strip()) <= 120
+                    or type(policy.get('youtube_account_id')) is not int or policy['youtube_account_id'] < 1):
+                raise WorkflowError('예약된 트렌드 주제를 확인하세요.')
+            reference_id = policy.get('reference_video_id', '')
+            if not isinstance(reference_id, str) or (reference_id and not re.fullmatch(r'[A-Za-z0-9_-]{11}', reference_id)):
+                raise WorkflowError('선택한 참고 영상을 확인하세요.')
+            if policy.get('image_first_enabled') is True:
+                from newsflow.creation.catalog import validate as validate_selection
+                try:
+                    selection = validate_selection('image', policy.get('image_selection'))
+                except Exception:
+                    raise WorkflowError('예약된 장면 이미지 모델을 확인하세요.') from None
+                if selection != policy.get('image_selection'):
+                    raise WorkflowError('예약된 장면 이미지 모델을 확인하세요.')
+                from newsflow.video_models.catalog import CATALOG
+                image_video_model = CATALOG.model(policy.get('image_first_video_model'))
+                if (not image_video_model or image_video_model.get('enabled') is not True
+                        or image_video_model.get('reference_image') is not True
+                        or '9:16' not in image_video_model.get('aspect_ratios', [])):
+                    raise WorkflowError('예약된 이미지 기반 영상 모델을 확인하세요.')
+                from newsflow.character.kling import check as checked_video_settings
+                try:
+                    fixed_settings = checked_video_settings(policy.get('image_first_video_settings'))
+                except Exception:
+                    raise WorkflowError('예약된 이미지 기반 영상 설정을 확인하세요.') from None
+                if fixed_settings['video_model'] != image_video_model['id']:
+                    raise WorkflowError('예약된 이미지 기반 영상 모델과 설정이 다릅니다.')
+    else:
+        raise WorkflowError('예약된 콘텐츠 종류를 확인하세요.')
+    if (policy.get('version') != 1 or policy.get('authorized') is not True or
+            flow.get('mode') != mode or
+            policy.get('analysis_provider') not in {'openai', 'claude_api'} or
+            not isinstance(policy.get('analysis_model'), str) or not 1 <= len(policy['analysis_model']) <= 160 or
+            any(ord(c) < 32 for c in policy['analysis_model']) or
+            not isinstance(platforms, list) or not platforms or
+            any(p not in PLATFORMS for p in platforms) or sorted(set(platforms)) != flow.get('platforms') or
+            amount(policy.get('limit')) <= 0 or amount(policy['limit']) != amount(flow.get('limit'))):
+        raise WorkflowError('예약된 공급사와 작업 범위를 확인하세요.')
+    return deepcopy(policy)
+
+
+class ContentWorkflow:
+    def __init__(self, sessions, adapter: Adapter):
+        self.sessions, self.adapter = sessions, adapter
+
+    def _read(self, run_id: str) -> dict:
+        with self.sessions() as session:
+            row = session.get(ScheduledRun, run_id)
+            if not row or not isinstance(row.options, dict) or not isinstance(row.options.get("content_workflow"), dict):
+                raise WorkflowError("예약 제작 기록을 확인하세요.")
+            return deepcopy(row.options["content_workflow"])
+
+    def recover_local_video_initialization(self, run_id: str) -> bool:
+        """Resume only image-first journal setup; it never dispatches a provider."""
+        from newsflow.db.models import ProductionSchedule
+        with self.sessions() as session:
+            run = session.get(ScheduledRun, run_id)
+            schedule = session.get(ProductionSchedule, run.schedule_id) if run else None
+            if not run or run.status not in {'running', 'interrupted'}:
+                return False
+            try:
+                validate_authorization(schedule, run)
+            except WorkflowError:
+                return False
+        flow = self._read(run_id)
+        try:
+            eligible = (flow.get('version') == 1 and flow.get('mode') == 'trend_shorts'
+                        and flow.get('image_first_enabled') is True and flow.get('state') == 'inflight'
+                        and stages_for(flow)[flow['stage']] == 'video'
+                        and flow.get('request_id') == uuid5(UUID(run_id), 'video').hex
+                        and amount(flow['reserved']) <= amount(flow['limit'])
+                        and getattr(getattr(self.adapter, 'video', None), 'image_first_ready', False) is True)
+        except (KeyError, IndexError, TypeError, ValueError):
+            eligible = False
+        if not eligible:
+            return False
+        result = self.adapter.execute('video', deepcopy(flow), flow['request_id'])
+        if not isinstance(result, dict) or not result:
+            raise WorkflowError('영상 작업 초기화 기록을 확인하세요.')
+        self._finish(run_id, flow['request_id'], 'ready', result)
+        return True
+
+    def advance(self, run_id: str) -> str:
+        # Only a prepared stage is eligible. Re-entry after a crash cannot repeat it.
+        snapshot = self._read(run_id)
+        if snapshot.get("version") != 1 or snapshot.get("mode") not in STAGES:
+            raise WorkflowError("저장된 제작 설정을 확인하세요.")
+        stages = stages_for(snapshot)
+        index = snapshot.get("stage")
+        if type(index) is not int or not 0 <= index <= len(stages):
+            raise WorkflowError("제작 단계를 확인하세요.")
+        if snapshot.get("state") != "ready" or index == len(stages):
+            return str(snapshot.get("state", "unknown"))
+        stage = stages[index]
+        context = deepcopy(snapshot)
+        polled = None
+        if stage == 'wait_video':
+            polled = self.adapter.poll_video(context)
+            if not isinstance(polled, dict):
+                raise WorkflowError('영상 진행 상태를 확인하세요.')
+            if polled.get('status') == 'running':
+                return 'waiting'
+            if polled.get('status') != 'success' or type(polled.get('render_id')) is not int or polled['render_id'] < 1:
+                raise WorkflowError('영상 제작 결과를 확인하세요.')
+        paid = stage in PAID and not (stage == 'script' and snapshot.get('independent_review_enabled') is True)
+        quote = amount(self.adapter.quote(stage, context)) if paid else Decimal("0")
+        if paid and quote <= 0:
+            raise WorkflowError("확인된 유료 요청 한도가 없습니다.")
+        if amount(snapshot["reserved"]) + quote > amount(snapshot["limit"]):
+            raise WorkflowError("작업당 한도를 초과합니다.")
+        request_id = authoring_request_id(run_id, stage, snapshot.get('pending_repair'))
+        with self.sessions.begin() as session:
+            session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            row = session.get(ScheduledRun, run_id)
+            current = deepcopy(row.options["content_workflow"])
+            if current != snapshot:
+                raise WorkflowError("작업 상태가 변경됐습니다.")
+            current.update(state="inflight", request_id=request_id,
+                           reserved=str(amount(current["reserved"]) + quote))
+            row.options = {**row.options, "content_workflow": current}
+            row.updated_at, row.revision = utcnow(), row.revision + 1
+        try:
+            result = polled if stage == 'wait_video' else self.adapter.execute(stage, context, request_id)
+            if not isinstance(result, dict) or not result or any(not isinstance(k, str) for k in result):
+                raise WorkflowError("제작 결과를 확인할 수 없습니다.")
+        except Exception as exc:
+            from newsflow.trend.transcript import TranscriptUnavailable, TranscriptRateLimited
+            if stage == 'script' and snapshot.get('independent_review_enabled') is True:
+                from newsflow.trend.creative_pipeline import CandidateSelectionError
+                failure = 'script_review_failed' if isinstance(exc, CandidateSelectionError) else 'script_save_failed'
+                self._finish(run_id, request_id, failure, None)
+                return failure
+            if stage in {'script', 'reference_analysis', 'scene_directions', 'creative_ideas', 'candidate_drafts', 'candidate_review', 'timed_review'} and isinstance(exc, ConfirmedAuthoringFailure):
+                if stage == 'candidate_review' and not snapshot.get('timed_review_enabled') and exc.reason in {'schema', 'json', 'content'}:
+                    # Only a confirmed response can use existing candidate scores.
+                    # Never repeat a request whose outcome might be unknown.
+                    from newsflow.trend.creative_pipeline import CandidateBundle
+                    ideas = snapshot.get('artifacts', {}).get('creative_ideas') or {}
+                    drafts = snapshot.get('artifacts', {}).get('candidate_drafts') or {}
+                    try:
+                        CandidateBundle.model_validate(drafts.get('candidates'))
+                        if not ideas.get('video_id') or ideas['video_id'] != drafts.get('video_id'):
+                            raise ValueError('candidate identity mismatch')
+                    except (ValueError, TypeError):
+                        pass
+                    else:
+                        return self._finish(run_id, request_id, 'ready', {
+                            'video_id': ideas['video_id'], 'review': None,
+                            'selection_method': 'candidate_self_scores',
+                            'review_failure_reason': exc.reason, 'request_id': request_id})
+                details = {'failure_reason': exc.reason}
+                if exc.feedback:
+                    details['validation_feedback'] = exc.feedback
+                if (stage in REPAIR_STAGES and snapshot.get('auto_authoring_repair') is True
+                        and not snapshot.get('pending_repair') and exc.reason in {'schema','json','output_limit'}):
+                    if amount(snapshot['reserved']) + quote * 2 > amount(snapshot['limit']):
+                        details['repair_blocked'] = 'limit'
+                    elif self._prepare_repair(run_id, stage, request_id, details, exc.candidate, quote):
+                        return 'ready'
+                self._finish(run_id, request_id, 'authoring_failed', details)
+                return 'authoring_failed'
+            if stage in {'reference_analysis', 'reference_audio'} and isinstance(exc, TranscriptRateLimited):
+                self._finish(run_id, request_id, 'captions_rate_limited', None)
+                return 'captions_rate_limited'
+            if stage in {'reference_analysis', 'reference_audio'} and isinstance(exc, TranscriptUnavailable):
+                self._finish(run_id, request_id, 'captions_unavailable', None)
+                return 'captions_unavailable'
+            if stage == 'reference_audio':
+                from newsflow.trend.speech_transcription import TranscriptionError
+                if isinstance(exc, TranscriptionError):
+                    allowed = {'authentication', 'rate_limit', 'request', 'service', 'connection', 'response', 'visual_unavailable'}
+                    reason = exc.reason if exc.reason in allowed else 'unknown'
+                    self._finish(run_id, request_id, 'unknown', {'failure_reason': reason})
+                    return 'unknown'
+            # It may already have reached a paid provider. Do not retry or release its reservation.
+            self._finish(run_id, request_id, "unknown", None)
+            return "unknown"
+        return self._finish(run_id, request_id, "ready", result)
+
+    def _prepare_repair(self, run_id, stage, original, details, candidate, quote):
+        from sqlalchemy import select
+        from newsflow.db.models import APIRequestReservation, ProductionSchedule
+        with self.sessions.begin() as session:
+            session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            row = session.get(ScheduledRun, run_id)
+            policy = validate_authorization(session.get(ProductionSchedule, row.schedule_id), row)
+            flow = deepcopy(row.options['content_workflow'])
+            if (row.status != 'running' or policy.get('auto_authoring_repair') is not True
+                    or flow.get('pending_repair') or flow['state'] != 'inflight'
+                    or flow['request_id'] != original or original != authoring_request_id(run_id, stage)
+                    or amount(flow['reserved']) + quote > amount(flow['limit'])):
+                return False
+            receipt = session.scalar(select(APIRequestReservation).where(APIRequestReservation.request_id == original))
+            if (not receipt or receipt.status != 'failed' or not receipt.finished_at or receipt.test_only
+                    or receipt.provider != policy['analysis_provider'] or receipt.model != policy['analysis_model']
+                    or receipt.kind != 'script' or not isinstance(receipt.usage, dict)
+                    or not all(type(receipt.usage.get(k)) is int and receipt.usage[k] >= 0
+                               for k in ('prompt_tokens', 'completion_tokens'))):
+                return False
+            flow.update(state='ready', pending_repair={'stage': stage, 'original': original,
+                        **details, 'candidate': candidate})
+            row.options = {**row.options, 'content_workflow': flow}
+            row.message = 'AI가 응답 오류를 분석하고 해당 단계만 교정합니다.'
+            row.updated_at, row.revision = utcnow(), row.revision + 1
+            return True
+
+    def _finish(self, run_id: str, request_id: str, state: str, result: dict | None) -> str:
+        with self.sessions.begin() as session:
+            session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            row = session.get(ScheduledRun, run_id)
+            current = deepcopy(row.options["content_workflow"])
+            if current.get("state") != "inflight" or current.get("request_id") != request_id:
+                raise WorkflowError("작업 상태가 변경됐습니다.")
+            if result is not None and state in {'authoring_failed', 'unknown'}:
+                current['failure'] = result
+            elif result is not None:
+                stages = stages_for(current)
+                stage = stages[current["stage"]]
+                repair = current.pop('pending_repair', None)
+                if repair:
+                    current.setdefault('authoring_repairs', {})[stage] = {
+                        'original': repair['original'], 'corrected': request_id,
+                        'reason': repair['failure_reason']}
+                    row.message = 'AI 교정 결과가 검증을 통과해 다음 단계를 진행합니다.'
+                if stage == 'timed_review':
+                    # All existing image, video and composition paths use this same plan pointer.
+                    # Keep both the original measured plan receipt and the new one in the review.
+                    current['artifacts']['narration_audio'] = result['plan']
+                    # The initial media quote used the full remaining allowance before TTS.
+                    # Deduct the actual review reservations, including a confirmed format repair.
+                    production = current['artifacts']['prepare_video']
+                    remaining = amount(current['limit']) - amount(current['reserved'])
+                    difference = amount(production['total']) - remaining
+                    production['total'] = str(remaining)
+                    production['video_reserve_usd'] = str(max(Decimal('0'), amount(production['video_reserve_usd']) - difference))
+                current["artifacts"][stage] = result
+                current["stage"] += 1
+                if current["stage"] == len(stages):
+                    state = "completed"
+            current["state"] = state
+            row.options = {**row.options, "content_workflow": current}
+            row.updated_at, row.revision = utcnow(), row.revision + 1
+            return state

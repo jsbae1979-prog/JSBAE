@@ -14,7 +14,7 @@ from typing import ClassVar, Protocol
 
 OPENAI_BASE = "https://api.openai.com/v1"
 # Whole-collection curation may opt into a longer wait; ordinary call defaults stay unchanged.
-MAX_TIMEOUT_SECONDS = 300
+MAX_TIMEOUT_SECONDS = 600
 
 
 class ProviderError(Exception):
@@ -254,7 +254,7 @@ class Options:
             not 0 <= self.temperature <= 1
             or not 1 <= self.timeout <= MAX_TIMEOUT_SECONDS
             or type(self.max_tokens) is not int
-            or not 200 <= self.max_tokens <= (100_000 if self.model == "claude-sonnet-4-6" else 9000)
+            or not 200 <= self.max_tokens <= (128_000 if self.model == "claude-sonnet-4-6" else 9000)
         ):
             raise ValueError("AI 호출 옵션 범위를 확인하세요.")
 
@@ -355,6 +355,7 @@ SCRIPT_INSTRUCTION_V1 = (
     "Scene seconds must sum exactly to the requested duration. Korean narration speaks about five syllables "
     "per second: keep each scene's narration within roughly 4.5 characters per second of its seconds. "
     "Captions are short subtitle lines under 40 characters. "
+    'For each scene, material must be a distinct concise visual direction for illustrative B-roll, choosing natural lifelike imagery for concrete subjects or restrained stylized graphics for abstract concepts: a concrete subject, setting, shot size and one simple continuous movement appropriate to that scene. Use only supplied evidence, do not invent event details, and do not depict identifiable real people, logos, exact locations, graphic harm or text. Avoid transformations, changing structures, readable screens and close-up hands. Prefer a stable environment or object to a device interface. Describe a generic illustrative scene, never claim it is actual footage. '
     "If evidence.news_usage_contract is present, follow that server-generated composition and narration-length "
     "contract for QUICK or STANDARD. Use evidence.analysis_result as a reviewable analysis, not verified fact; "
     "when it discusses other articles, compose only for the currently selected articles and their sources. "
@@ -464,6 +465,7 @@ SCRIPT_INSTRUCTION_V2 = (
     'recommendations; phrase actions as things to check. No sensational claims, no graphic descriptions, no '
     'full article copying, no secrets, no URLs in the text. When the topic involves weapons, injury, death or '
     'children at risk, material must describe non-graphic visuals only (silhouettes, icons, text cards). '
+    'For each scene, material must be a distinct concise visual direction for illustrative B-roll, choosing natural lifelike imagery for concrete subjects or restrained stylized graphics for abstract concepts: a concrete subject, setting, shot size and one simple continuous movement appropriate to that scene. Use only supplied evidence, do not invent event details, and do not depict identifiable real people, logos, exact locations, graphic harm or text. Avoid transformations, changing structures, readable screens and close-up hands. Prefer a stable environment or object to a device interface. Describe a generic illustrative scene, never claim it is actual footage. '
     'Limits: title <=100, hook <=200, summary <=500, narration follows the explicit server scene budget '
     'when present, caption <=150, material <=200, closing '
     '<=200, each analysis text field <=150. Preserve evidence.presentation style/tone/audience without '
@@ -522,7 +524,7 @@ def prompt_instruction(kind, evidence=None, *, version=None):
 
 def prompt_options(options, kind, version):
     overhead = (400 if kind == "analysis" else 600) if version == "v2" else 0
-    ceiling = 100_000 if options.model == "claude-sonnet-4-6" else 9000
+    ceiling = 128_000 if options.model == "claude-sonnet-4-6" else 9000
     return replace(options, max_tokens=min(ceiling, options.max_tokens + overhead))
 
 

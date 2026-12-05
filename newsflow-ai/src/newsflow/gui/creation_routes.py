@@ -1,8 +1,11 @@
 """Independent image studio; all writes retain the application's CSRF boundary."""
+import json
+from uuid import UUID
 from typing import Annotated
 
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
+from pydantic import BaseModel, ConfigDict, Field
 
 from newsflow.creation.catalog import (
     IMAGE_MODELS,
@@ -19,10 +22,243 @@ from .routes import go, page
 router = APIRouter()
 
 
+class ImageTopic(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True, str_strip_whitespace=True)
+    topic: str = Field(min_length=8, max_length=160)
+
+
+TOPIC_BRIEF = (
+    'Invent one original, visually specific image idea in natural Korean. Focus on a single '
+    'subject doing something observable, a setting, and an expressive visual detail. Use the '
+    'two inspiration cues freely. Write a single editable sentence, no headings, marketing '
+    'claims, artist names, camera settings or hashtags. Do not generate the picture.'
+)
+
+
+def topic_inspiration(request_id):
+    seed = UUID(hex=request_id).bytes
+    genres = ('여행', '일상', '도시', '판타지', '자연', '동물', '미래', '정물', '음식', '건축', '공예')
+    details = ('뜻밖의 만남', '크기의 대비', '작은 발견', '색의 대비', '기다림', '빛과 그림자',
+               '움직임의 흔적', '고요한 순간', '계절의 변화', '보는 각도의 반전')
+    return {'분야': genres[seed[0] % len(genres)], '발상 단서': details[seed[-1] % len(details)]}
+
+
+@router.post('/api/image-studio/topic')
+def suggest_image_topic(request: Request, request_id: str = Form(pattern=r'^[a-f0-9]{32}$'),
+                        consent: bool = Form(False)):
+    from newsflow.character.schema import CharacterError
+    from newsflow.intelligence.api_settings import read_api_settings
+    from newsflow.intelligence.provider import Options
+    if not consent:
+        raise HTTPException(422, 'Claude 주제 생성 요청을 확인하세요.')
+    ai = getattr(request.app.state, 'character_authoring', None)
+    if ai is None:
+        raise HTTPException(409, '설정에서 Claude API 연결을 확인하세요.')
+    model = read_api_settings(request.app.state.sessions, 'claude_api').model
+    try:
+        result = ai.generate(TOPIC_BRIEF, topic_inspiration(request_id), ImageTopic,
+                             Options(model=model, max_tokens=400, timeout=60), provider='claude_api',
+                             request_id='image-topic:' + request_id, consent=True, kind='script')
+    except CharacterError as exc:
+        message = {'budget': 'Claude 사용 설정 및 기존 요청 상태를 확인하세요.',
+                   'provider': 'Claude 연결 상태와 모델을 확인하세요.'}.get(exc.code, 'Claude 주제를 받지 못했습니다.')
+        raise HTTPException(409, message) from None
+    return {'topic': result.topic}
+
+
+def image_motion(request):
+    from newsflow.creation.image_motion import ImageMotion
+    return ImageMotion(request.app.state.image_studio, request.app.state.config.data_dir,
+                       getattr(getattr(request.app.state, 'character', None), 'ffmpeg', None))
+
+
+@router.get('/api/image-studio/{identifier}/motion')
+def motion_latest(request: Request, identifier: int):
+    try:
+        request.app.state.image_studio.get(identifier)
+        run_id = image_motion(request).latest(identifier)
+        return {'id': run_id, 'url': f'/image-studio/motion/{run_id}/file' if run_id else None}
+    except (PublishingError, ValueError, OSError):
+        raise HTTPException(404, '이미지 작업을 확인하세요.') from None
+
+
+@router.post('/api/image-studio/{identifier}/motion')
+def motion_create(request: Request, identifier: int, reviewed: bool = Form(False)):
+    try:
+        run_id = image_motion(request).create(identifier, reviewed=reviewed)
+        return {'id': run_id, 'url': f'/image-studio/motion/{run_id}/file'}
+    except Exception:
+        raise HTTPException(422, '이미지 또는 PC 영상 제작 환경을 확인하세요.') from None
+
+
+@router.get('/image-studio/motion/{run_id}/file')
+def motion_file(request: Request, run_id: int, download: bool = False):
+    try:
+        return FileResponse(image_motion(request).path(run_id), media_type='video/mp4',
+                            filename='image-motion.mp4' if download else None)
+    except (PublishingError, ValueError, OSError):
+        raise HTTPException(404, '완료된 영상을 확인하세요.') from None
+
+
+def _image_video(request, identifier, job_id):
+    job = request.app.state.character.read(job_id)
+    if job.get('image_draft_id') != identifier or not job.get('direct_video'):
+        raise ValueError('image job mismatch')
+    return job
+
+
+@router.post('/api/image-studio/{identifier}/video-ai')
+def image_video_create(request: Request, identifier: int, prompt: str = Form(..., max_length=2000),
+                       settings: str = Form(..., max_length=8000), budget: str = Form(...),
+                       request_id: str = Form(...), reviewed: bool = Form(False)):
+    if not reviewed:
+        raise HTTPException(422, '이미지와 사용 권한을 확인하세요.')
+    try:
+        from newsflow.character.kling import field_errors
+        selected = json.loads(settings)
+        if field_errors(selected):
+            raise ValueError('unsupported settings')
+        image = request.app.state.image_studio
+        asset = image.export(identifier, reviewed=True)
+        raw = image.asset(asset).read_bytes()
+        job_id, created = request.app.state.character.create_episode(
+            prompt, budget, reference=raw, settings=selected, request_id=request_id,
+            reference_asset=asset, direct_video=True, image_draft_id=identifier)
+        return {'id': job_id, 'created': created, 'state': 'script_review'}
+    except Exception:
+        raise HTTPException(422, '이미지, 움직임, 모델과 예산 설정을 확인하세요.') from None
+
+
+@router.get('/api/image-studio/{identifier}/video-ai/{job_id}')
+def image_video_status(request: Request, identifier: int, job_id: str):
+    try:
+        job = _image_video(request, identifier, job_id)
+        failure = job.get('prepare_failure') or {}
+        phase = failure.get('phase') if isinstance(failure, dict) else None
+        reason = failure.get('reason') if isinstance(failure, dict) else None
+        allowed = {'unsupported_response', 'video_ai_key_missing', 'video_ai_auth_failed',
+                   'video_ai_credits', 'video_ai_bad_input', 'video_ai_bad_model',
+                   'video_ai_rate_limited', 'video_ai_unavailable', 'video_ai_bad_response'}
+        return {'id': job_id, 'state': job['state'], 'nativeSound': (job.get('studio_selection') or {}).get('sound') == 'on', 'budget': job['episode_limit'],
+                'quote': job.get('quote_total_usd'), 'quoteHash': job.get('quote_hash'),
+                'failurePhase': phase if phase in {'connection', 'image_upload', 'quote'} else None,
+                'failureReason': reason if reason in allowed else None,
+                'scenes': [{'position': s['position'], 'state': s['state'],
+                            'observed': (s.get('status_diagnostics') or {}).get('observed_state'),
+                            'checkedAt': (s.get('status_diagnostics') or {}).get('checked_at'),
+                            'url': f'/character/{job_id}/clips/{s["position"]}' if s['state'] == 'downloaded' else None}
+                           for s in job.get('scenes', [])],
+                'url': f'/character/{job_id}/file' if job['state'] == 'completed' else None}
+    except Exception:
+        raise HTTPException(404, '영상 작업을 확인하세요.') from None
+
+
+@router.get('/api/image-studio/{identifier}/video-ai')
+def image_video_latest(request: Request, identifier: int):
+    try:
+        request.app.state.image_studio.get(identifier)
+        service = request.app.state.character
+        enabled = bool(getattr(service, '_manual_character_execution_enabled',
+                               not getattr(service, '_operating_quote_only', False)))
+        for job in request.app.state.character.listing():
+            if job.get('image_draft_id') == identifier and job.get('direct_video'):
+                return {**image_video_status(request, identifier, job['id']), 'executionEnabled': enabled}
+        return {'id': None, 'executionEnabled': enabled}
+    except Exception:
+        raise HTTPException(404, '이미지 작업을 확인하세요.') from None
+
+
+def _feed_video_source(request, identifier, rank, kind, version):
+    if identifier < 1 or rank not in (1, 2, 3) or version < 1 or kind not in ('attempt', 'design'):
+        raise ValueError('invalid source')
+    feeds = request.app.state.top_three_feeds
+    if kind == 'attempt':
+        path = feeds.path(identifier, rank, attempt=version)
+    else:
+        from newsflow.creation.feed_designs import FeedDesigns
+        designs = FeedDesigns(feeds)
+        saved = designs.version(identifier, rank, version)
+        path = designs.path(saved['filename'], saved['sha256'])
+    return path, f'feed:{identifier}:{rank}:{kind}:{version}'
+
+
+@router.get('/api/feed-batches/{identifier}/items/{rank}/video-source/{kind}/{version}/motion')
+def feed_motion_latest(request: Request, identifier: int, rank: int, kind: str, version: int):
+    try:
+        _, key = _feed_video_source(request, identifier, rank, kind, version)
+        run_id = image_motion(request).latest_source({'feed_source': key})
+        return {'id': run_id, 'url': f'/image-studio/motion/{run_id}/file' if run_id else None}
+    except Exception:
+        raise HTTPException(404, '저장된 이미지 버전을 확인하세요.') from None
+
+
+@router.post('/api/feed-batches/{identifier}/items/{rank}/video-source/{kind}/{version}/motion')
+def feed_motion_create(request: Request, identifier: int, rank: int, kind: str, version: int, reviewed: bool = Form(False)):
+    if not reviewed: raise HTTPException(422, '이미지와 사용 권한을 확인하세요.')
+    try:
+        path, key = _feed_video_source(request, identifier, rank, kind, version)
+        from hashlib import sha256
+        run_id = image_motion(request).create_source(path, {'feed_source': key}, {'source_sha256': sha256(path.read_bytes()).hexdigest()})
+        return {'id': run_id, 'url': f'/image-studio/motion/{run_id}/file'}
+    except Exception:
+        raise HTTPException(422, '이미지 또는 PC 영상 제작 환경을 확인하세요.') from None
+
+
+@router.post('/api/feed-batches/{identifier}/items/{rank}/video-source/{kind}/{version}/video-ai')
+def feed_video_create(request: Request, identifier: int, rank: int, kind: str, version: int,
+                      prompt: str = Form(..., max_length=60), settings: str = Form(..., max_length=8000),
+                      budget: str = Form(...), request_id: str = Form(...), reviewed: bool = Form(False)):
+    if not reviewed: raise HTTPException(422, '이미지와 사용 권한을 확인하세요.')
+    try:
+        from newsflow.character.kling import field_errors
+        path, key = _feed_video_source(request, identifier, rank, kind, version)
+        selected = json.loads(settings)
+        if field_errors(selected): raise ValueError('unsupported settings')
+        image = request.app.state.image_studio
+        asset = image.asset_bytes(path.read_bytes())
+        job_id, created = request.app.state.character.create_episode(
+            prompt, budget, reference=image.asset(asset).read_bytes(), settings=selected, request_id=request_id,
+            reference_asset=asset, direct_video=True, image_draft_id=key)
+        return {'id': job_id, 'created': created, 'state': 'script_review'}
+    except Exception:
+        raise HTTPException(422, '이미지, 움직임, 모델과 예산 설정을 확인하세요.') from None
+
+
+@router.get('/api/feed-batches/{identifier}/items/{rank}/video-source/{kind}/{version}/video-ai')
+def feed_video_latest(request: Request, identifier: int, rank: int, kind: str, version: int):
+    try:
+        _, key = _feed_video_source(request, identifier, rank, kind, version)
+        service = request.app.state.character
+        enabled = bool(getattr(service, '_manual_character_execution_enabled', not getattr(service, '_operating_quote_only', False)))
+        for job in service.listing():
+            if job.get('image_draft_id') == key and job.get('direct_video'):
+                return {**image_video_status(request, key, job['id']), 'executionEnabled': enabled}
+        return {'id': None, 'executionEnabled': enabled}
+    except Exception:
+        raise HTTPException(404, '저장된 이미지 버전을 확인하세요.') from None
+
+
+@router.get('/api/feed-batches/{identifier}/items/{rank}/video-source/{kind}/{version}/video-ai/{job_id}')
+def feed_video_status(request: Request, identifier: int, rank: int, kind: str, version: int, job_id: str):
+    try:
+        _, key = _feed_video_source(request, identifier, rank, kind, version)
+        return image_video_status(request, key, job_id)
+    except Exception:
+        raise HTTPException(404, '영상 작업을 확인하세요.') from None
+
+
+
+
 def context(request, identifier=None, error=''):
     service = request.app.state.image_studio
     draft = service.get(identifier) if identifier else None
-    return {'active': 'image', 'image_models': IMAGE_MODELS, 'image_sizes': IMAGE_SIZES,
+    quote = None
+    if draft:
+        from newsflow.creation.image_pricing import manual_quote
+        import time
+        try: quote = manual_quote(service, identifier, now=time.time())
+        except (PublishingError, SelectionError, ValueError): pass
+    return {'manual_quote': quote, 'active': 'image', 'image_models': IMAGE_MODELS, 'image_sizes': IMAGE_SIZES,
         'image_qualities': IMAGE_QUALITIES, 'selected': read_defaults(service.sessions, 'image'),
         'draft': draft, 'output': service.output(identifier) if draft else None,
         'drafts': service.recent(), 'assets': service.assets(), 'error': error,
@@ -65,9 +301,28 @@ def defaults(request: Request, model: str = Form(...), size: str = Form(...),
     return go('/image-studio')
 
 
-@router.post('/image-studio/{identifier}/generate')
-def generate(request: Request, identifier: int, consent: bool = Form(False), reviewed: bool = Form(False)):
+@router.get('/api/image-studio/{identifier}/cost')
+def image_cost(request: Request, identifier: int):
+    import time
+    from newsflow.creation.image_pricing import manual_quote
     try:
+        return JSONResponse(manual_quote(request.app.state.image_studio, identifier, now=time.time()),
+                            headers={'Cache-Control':'no-store'})
+    except (PublishingError, SelectionError, ValueError):
+        raise HTTPException(422, '이미지 예상 비용을 확인할 수 없습니다.') from None
+
+
+@router.post('/image-studio/{identifier}/generate')
+def generate(request: Request, identifier: int, consent: bool = Form(False), reviewed: bool = Form(False),
+             cost_fingerprint: str = Form('', max_length=64)):
+    try:
+        import hmac, time
+        from newsflow.creation.image_pricing import manual_quote
+        quote = manual_quote(request.app.state.image_studio, identifier, now=time.time())
+        if not consent or not reviewed or not hmac.compare_digest(cost_fingerprint, quote['fingerprint']):
+            raise PublishingError('현재 이미지의 예상 비용을 확인하고 승인하세요.')
+        from bat_distribution.studio_image_access import authorize_manual_quote
+        authorize_manual_quote(identifier, quote['fingerprint'])
         request.app.state.image_studio.execute(identifier, consent=consent, reviewed=reviewed)
         return go('/image-studio?draft_id=' + str(identifier))
     except (PublishingError, SelectionError) as exc:

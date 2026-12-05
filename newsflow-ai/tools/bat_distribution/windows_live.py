@@ -40,9 +40,6 @@ def load_config(root):
     layout = json.loads((root / 'app/layout.json').read_bytes())
     if layout.get('liveStartStopConnected') is not True:
         raise Blocked('live-start-stop-not-provisioned')
-    if layout.get('portableFirstRun') is True:
-        from .portable import load_portable
-        return load_portable(root, layout)
     if layout.get('operatingProfile') == 'restored-local-operation':
         from .operation import load_operating
         return load_operating(root, layout)
@@ -106,9 +103,6 @@ def _read_session(profile):
 
 
 def _profile(config, create):
-    if config.profile_kind == 'portable-local-operation':
-        from .portable import prepare_profile
-        return prepare_profile(config, create)
     from newsflow.distribution.windows_profile import current_sid, private_directory
     import win32security
     if not config.profile.exists() and not create:
@@ -171,14 +165,11 @@ class WindowsStart:
         private_directory(path)
 
     def reserve_exclusive(self, host, port):
-        from newsflow.runtime import reserve_socket, PortInUseError
+        from newsflow.runtime import reserve_socket
         class Lease:
             def __init__(self):
                 self.host, self.port = host, port
-                try:
-                    self.socket = reserve_socket(host, port)
-                except PortInUseError:
-                    raise OSError('fixed-loopback-port-in-use') from None
+                self.socket = reserve_socket(host, port)
             def close(self):
                 self.socket.close()
         return Lease()
@@ -378,7 +369,6 @@ def active_character_trial_policy(config, policy):
     return policy
 
 
-
 def character_story_policy(config):
     """Optional separate story-only approval; never revive a prior paid trial."""
     if config.profile_kind != 'restored-local-operation':
@@ -431,12 +421,11 @@ def start(config, plan):
                 raise Blocked('character-overlapping-approvals')
             character_native_factory = None
             if config.profile_kind in {'restored-local-operation', 'portable-local-operation'}:
-                # Capture before the global deny factory. Normal key saving gets
-                # protect-only authority; the trial retains its separate scope.
+                # Normal key registration may protect only its own credential.
                 from newsflow.oauth.vault import _DPAPI
                 character_native_factory = _DPAPI
             credential_boundary = None
-            if config.profile_kind in {'restored-private-validation', 'restored-local-operation', 'portable-local-operation'}:
+            if config.profile_kind in {'restored-private-validation', 'restored-local-operation'}:
                 from .restored_install import disable_credential_decryption
                 credential_boundary = disable_credential_decryption()
             from newsflow.main import create_app
@@ -447,11 +436,14 @@ def start(config, plan):
             app = create_app(Settings(data_dir=config.profile, host='127.0.0.1', port=config.port), adapter=adapter, automatic_start=True,
                              character_ffmpeg=config.program/'tools/ffmpeg.exe',
                              character_ffprobe=config.program/'tools/ffprobe.exe')
+            app.state.video.engine.ffmpeg = config.program / 'tools/ffmpeg.exe'
+            app.state.video.engine.ffprobe = config.program / 'tools/ffprobe.exe'
             from .data_location import install as install_data_location
             install_data_location(app,config)
-            # No automatic scheduling in validation or newly adopted local operation.
-            # Existing reservations/history stay intact; no product scheduler change.
-            app.state.scheduler.start = lambda: None
+            # The explicit operating profile can run enabled local reservations.
+            # Validation and synthetic profiles never acquire a live scheduler.
+            if config.profile_kind not in {'restored-local-operation', 'portable-local-operation'}:
+                app.state.scheduler.start = lambda: None
             app.state.publishing_calendar.start = lambda: None
             character_trial = None
             if trial_policy is not None:
@@ -499,6 +491,7 @@ def start(config, plan):
             news_analysis_access = None
             feed_image_access = None
             studio_image_access = None
+            precision_access = None
             character_authoring = None
             if manual_enabled and trial_policy is None:
                 from .character_authoring import install as install_character_authoring
@@ -511,6 +504,33 @@ def start(config, plan):
                 feed_image_access = install_feed_image_access(app, config.profile, character_native_factory)
                 from .studio_image_access import install as install_studio_image_access
                 studio_image_access = install_studio_image_access(app, config.profile, character_native_factory)
+                from .scheduled_trend_video_authority import ScheduledTrendVideo
+                app.state.trend_image_video_access = ScheduledTrendVideo(app, config.profile, character_native_factory)
+                from .precision_access import install as install_precision_access
+                precision_access = install_precision_access(app, config.profile, character_native_factory)
+                from .scheduled_news_image_adapter import NewsImageAdapter
+                from .scheduled_news_shorts_adapter import NewsShortsAdapter
+                from .scheduled_character_adapter import CharacterAdapter
+                from .scheduled_trend_adapter import create_trend_adapter
+                from .scheduled_youtube_discovery import ScheduledYouTubeDiscovery
+                def scheduled_content_factory(run_id):
+                    from newsflow.db.models import ScheduledRun
+                    with app.state.sessions() as session:
+                        row = session.get(ScheduledRun, run_id)
+                        if isinstance(row.options.get('character_authorization'), dict):
+                            policy = dict(row.options['character_authorization'])
+                            return CharacterAdapter(app, run_id, policy)
+                        policy = dict(row.options['content_authorization'])
+                    if policy.get('mode') == 'news_shorts':
+                        return NewsShortsAdapter(app, news_analysis_access, app.state.news_video_access, run_id, policy)
+                    if policy.get('mode') == 'trend_shorts':
+                        owner = getattr(app.state, 'trend_youtube_access', None)
+                        if owner is None:
+                            raise ValueError('유튜브 검색 연결을 확인하세요.')
+                        return create_trend_adapter(app, app.state.news_video_access, run_id, policy,
+                                                    ScheduledYouTubeDiscovery(app, run_id, owner))
+                    return NewsImageAdapter(app, news_analysis_access, feed_image_access, run_id, policy)
+                app.state.scheduler.content_factory = scheduled_content_factory
             import uvicorn
             session = LaunchSession(config.port)
             nonce = secrets.token_hex(32)
@@ -524,12 +544,13 @@ def start(config, plan):
             if config.profile_kind == 'restored-private-validation':
                 from .restored_install import RestoredRequests
                 request_boundary = RestoredRequests(LocalAccess(app, session))
-            elif config.profile_kind in {'restored-local-operation', 'portable-local-operation'}:
+            elif config.profile_kind == 'restored-local-operation':
                 from .operation import OperatingRequests
                 authenticated_app = LocalAccess(app, session)
                 request_boundary = OperatingRequests(authenticated_app)
                 from .youtube_access import install as install_youtube_connection
                 youtube_connection = install_youtube_connection(app, config.profile, character_native_factory)
+                app.state.trend_youtube_access = youtube_connection
                 request_boundary = youtube_connection.wrap(request_boundary, authenticated_app)
                 from .meta_access import MetaRequests
                 meta_enabled = json.loads((config.program / 'app/layout.json').read_bytes()).get('metaPublishingConnected') is True
@@ -569,12 +590,18 @@ def start(config, plan):
                     request_boundary = feed_image_access.wrap(request_boundary, authenticated_app)
                 if studio_image_access is not None:
                     request_boundary = studio_image_access.wrap(request_boundary, authenticated_app)
+                if precision_access is not None:
+                    request_boundary = precision_access.wrap(request_boundary, authenticated_app)
                 if claude_connection_check is not None:
                     request_boundary = claude_connection_check.wrap(request_boundary, authenticated_app)
                 if provider_connection_check is not None:
                     request_boundary = provider_connection_check.wrap(request_boundary, authenticated_app)
                 if voice_catalog_access is not None:
                     request_boundary = voice_catalog_access.wrap(request_boundary, authenticated_app)
+                from .news_video_access import install as install_news_video_access
+                news_video_access = install_news_video_access(app, config.profile, character_native_factory)
+                app.state.news_video_access = news_video_access
+                request_boundary = news_video_access.wrap(request_boundary, authenticated_app)
             elif config.profile_kind == 'synthetic-local-work':
                 from .local_work import LocalWorkRequests
                 request_boundary = LocalWorkRequests(LocalAccess(app, session))
