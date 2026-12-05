@@ -407,6 +407,28 @@ class ContentWorkflow:
             row.message = '저장된 대본 검사 응답을 검증해 다음 단계를 진행합니다.'
             return True
 
+    def queue_cached_narration(self, run_id, *, recheck_completed_files=False):
+        """A single local-only continuation under the same voice, script and stage identity."""
+        from newsflow.db.models import ProductionSchedule
+        with self.sessions.begin() as session:
+            session.connection().exec_driver_sql('BEGIN IMMEDIATE')
+            row = session.get(ScheduledRun, run_id)
+            policy = validate_authorization(session.get(ProductionSchedule, row.schedule_id), row)
+            flow = deepcopy(row.options['content_workflow'])
+            if (row.status not in {'running','interrupted'} or policy.get('audio_first_enabled') is not True
+                    or not flow.get('artifacts',{}).get('prepare_video')
+                    or (flow.get('narration_cache_only') and not (recheck_completed_files is True and row.status == 'interrupted'))
+                    or flow['state'] != 'unknown' or stages_for(flow)[flow['stage']] != 'narration_audio'
+                    or flow['request_id'] != authoring_request_id(run_id, 'narration_audio')):
+                return False
+            flow.update(state='ready',narration_cache_only=True)
+            row.options = {**row.options,'content_workflow':flow}
+            if row.status == 'interrupted':
+                row.status = 'dispatching'
+            row.updated_at, row.revision = utcnow(), row.revision+1
+            row.message = '저장된 장면 음성과 자막 시점을 다시 확인합니다.'
+            return True
+
     def recover_local_video_initialization(self, run_id: str) -> bool:
         """Resume only image-first journal setup; it never dispatches a provider."""
         from newsflow.db.models import ProductionSchedule
@@ -573,6 +595,8 @@ class ContentWorkflow:
                     return 'unknown'
             # It may already have reached a paid provider. Do not retry or release its reservation.
             self._finish(run_id, request_id, "unknown", None)
+            if stage == 'narration_audio' and self.queue_cached_narration(run_id):
+                return 'ready'
             return "unknown"
         return self._finish(run_id, request_id, "ready", result)
 

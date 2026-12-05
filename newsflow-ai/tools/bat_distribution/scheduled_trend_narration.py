@@ -104,18 +104,34 @@ def prepare_narration(app, run_id, context, request_id):
             raise WorkflowError('음성 저장 위치를 확인하세요.')
         parent.mkdir(exist_ok=True)
         directory = parent / run_id
-        if directory.exists() or directory.is_symlink() or directory.is_junction():
-            raise WorkflowError('기존 음성 요청 기록을 확인하세요. 자동 재요청하지 않습니다.')
-        directory.mkdir()
+        if directory.is_symlink() or directory.is_junction():
+            raise WorkflowError('음성 저장 위치를 확인하세요.')
+        reuse = directory.exists()
+        if context.get('narration_cache_only') and not reuse:
+            raise WorkflowError('완료 음성이 없어 로컬 복구를 진행할 수 없습니다.')
+        if reuse:
+            if (not directory.is_dir() or {p.name for p in directory.iterdir()} !=
+                    {f'{i:03}.wav' for i in range(len(story['scenes']))}):
+                raise WorkflowError('완료된 장면 음성 세트를 확인하세요.')
+        else:
+            directory.mkdir()
         receipts, cues = [], []
+        attribution = False
         for index, scene in enumerate(story['scenes']):
             if scheduler.stop.is_set():
                 raise WorkflowError('음성 제작이 중단됐습니다. 요청 기록을 확인하세요.')
             target = directory / f'{index:03}.wav'
-            cues.append(_prepare_scene_audio(provider, scene['narration'], target, speech, scheduler.stop,
-                                            scene.get('narration_delivery')))
+            if not reuse:
+                cues.append(_prepare_scene_audio(provider, scene['narration'], target, speech, scheduler.stop,
+                                                scene.get('narration_delivery')))
+                attribution |= bool(provider.attribution_required)
             receipts.append(inspect_completed_audio(index, scene['narration'], target,
                                                     allow_unspoken=not scene['narration'].strip()))
+            if reuse:
+                saved, credit = (provider.completed_scene_cues(scene['narration'], speech,
+                    scene.get('narration_delivery'),receipts[-1]) if scene['narration'].strip() else ([],False))
+                cues.append(saved)
+                attribution |= credit
     finally:
         _REQUEST.reset(token)
         owner.scope_guard.release()
@@ -132,7 +148,7 @@ def prepare_narration(app, run_id, context, request_id):
                 'voice': policy['voice'], 'speech': asdict(speech), 'shortform': asdict(profile),
                 'voice_config_sha256': hashlib.sha256(json.dumps(config, sort_keys=True,
                     ensure_ascii=False, separators=(',', ':')).encode('utf-8')).hexdigest(),
-                'attribution_required': bool(provider.attribution_required)}
+                'attribution_required': attribution}
     encoded = json.dumps(manifest, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
     digest = hashlib.sha256(encoded.encode('utf-8')).hexdigest()
     with app.state.sessions.begin() as session:

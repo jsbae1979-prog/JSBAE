@@ -210,13 +210,29 @@ class ElevenLabsTTS:
         return {"tier": tier, "remaining": info["character_limit"] - info["character_count"],
                 "overage_disabled": True, "attribution_required": self.attribution_required}
 
-    def _cache_digest(self, text, speech):
+    def _delivery_settings(self, speech, delivery):
+        base_speed = 1 + speech.rate * .03
+        if delivery is None:
+            return {'speed': base_speed}
+        profiles = {'conversational': (1.00, .46), 'curious': (1.015, .40),
+                    'urgent': (1.045, .37), 'reflective': (.955, .55)}
+        if delivery not in profiles:
+            raise TTSError('장면의 내레이션 톤을 확인하세요.')
+        pace, stability = profiles[delivery]
+        settings = {'speed': min(1.2,max(.7,round(base_speed * pace, 3)))}
+        if self.config['model'] in ('eleven_multilingual_v2', 'eleven_flash_v2_5'):
+            settings['stability'] = stability
+        return settings
+
+    def _cache_digest(self, text, speech, delivery=None):
         secret = self.keys.key()
         if secret and secret in text:
             raise TTSError('비밀정보가 포함된 음성 요청은 실행할 수 없습니다.')
-        return hashlib.sha256(json.dumps([text, self.config['voice_id'], self.config['model'], speech.rate,
-                              hashlib.sha256(secret.encode()).hexdigest(),
-                              self.config['commercial']], ensure_ascii=False).encode()).hexdigest()
+        fields = [text, self.config['voice_id'], self.config['model'], speech.rate,
+                  hashlib.sha256(secret.encode()).hexdigest(), self.config['commercial']]
+        if delivery is not None:
+            fields.append(self._delivery_settings(speech, delivery))
+        return hashlib.sha256(json.dumps(fields, ensure_ascii=False).encode()).hexdigest()
 
     def remember_completed_cache(self, text, speech=None):
         """Explicit local reuse only. Missing/unknown cache never turns into an HTTP request."""
@@ -253,7 +269,29 @@ class ElevenLabsTTS:
             temporary.write_text(json.dumps(values, ensure_ascii=False), encoding='utf-8')
             replace_metadata(temporary, path)  # Separate additive receipts; original ledger/cache untouched.
 
-    def synthesize_timed(self, text, target, voice, seconds, speech=None, *, cancel=None):
+    def completed_scene_cues(self, text, speech, delivery, receipt):
+        """Verify the finished provider response for this exact voice, delivery, text and WAV."""
+        name = self._cache_digest(text, speech, delivery)
+        ledger = self.root / 'ledger.json'
+        if ledger.is_symlink() or not ledger.is_file():
+            raise TTSError('음성 완료 원장을 확인하세요.')
+        with FileLock(str(self.root / 'requests.lock'), timeout=1):
+            row = json.loads(ledger.read_text(encoding='utf-8')).get(name)
+        if (not isinstance(row, dict) or row.get('state') != 'completed' or row.get('sha256') != receipt['wav_sha256']
+                or not isinstance(row.get('cues'),list)):
+            raise TTSError('음성·목소리·완료 기록이 일치하지 않습니다.')
+        last = 0
+        for cue in row['cues']:
+            if (not isinstance(cue,dict) or not isinstance(cue.get('text'),str)
+                    or type(cue.get('start_ms')) is not int or type(cue.get('end_ms')) is not int
+                    or not last <= cue['start_ms'] < cue['end_ms'] <= round(receipt['seconds']*1000)+1):
+                raise TTSError('음성의 자막 시점을 확인하세요.')
+            last = cue['end_ms']
+        if ''.join(''.join(cue['text'].split()) for cue in row['cues']) != ''.join(text.split()):
+            raise TTSError('음성 자막과 대본이 다릅니다.')
+        return row['cues'], bool(row.get('attribution_required',True))
+
+    def synthesize_timed(self, text, target, voice, seconds, speech=None, *, cancel=None, delivery=None):
         config = self.config
         speech = speech or SpeechSettings()
         if (not self.consent or not config["enabled"] or voice != "elevenlabs"
@@ -265,7 +303,8 @@ class ElevenLabsTTS:
         # This explicit synthesis request is limited by characters, not historical monthly usage.
         if type(config.get("job_limit")) is not int or not 1 <= config["job_limit"] <= 10000 or len(text) > config["job_limit"]:
             raise TTSError("이번 음성 요청의 글자 수가 1회 실행 한도를 넘습니다.")
-        digest = self._cache_digest(text, speech)
+        settings = self._delivery_settings(speech, delivery)
+        digest = self._cache_digest(text, speech, delivery)
         self.root.mkdir(parents=True, exist_ok=True)
         ledger_path, cache = self.root / "ledger.json", self.root / f"{digest}.wav"
         with FileLock(str(self.root / "requests.lock"), timeout=1):
@@ -298,7 +337,7 @@ class ElevenLabsTTS:
                 self.reported_credits = None
                 response = self.transport("POST", f"/text-to-speech/{config['voice_id']}/with-timestamps?output_format=pcm_24000",
                                           {"text": text, "model_id": config["model"],
-                                           "voice_settings": {"speed": 1 + speech.rate * .03}})
+                                           "voice_settings": settings})
                 pcm = base64.b64decode(response["audio_base64"], validate=True)
                 if not 0 < len(pcm) <= 24000 * 2 * 120 or len(pcm) % 2:
                     raise TTSError("ElevenLabs PCM 형식 오류")
@@ -317,7 +356,8 @@ class ElevenLabsTTS:
                 from .narration_planning import measurement
 
                 try:
-                    receipt = measurement(text, config, speech, self.keys, cache, self.reported_credits)
+                    receipt = (measurement(text, config, speech, self.keys, cache, self.reported_credits)
+                               if delivery is None else None)
                 except (OSError, ValueError, TTSError):
                     receipt = None
                 if receipt:

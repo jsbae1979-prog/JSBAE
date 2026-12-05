@@ -91,6 +91,18 @@ def plan_audio_timing(story, receipts, model_durations, *, speed=1.0, version=8)
         if not supported:
             raise ValueError('음성 길이가 영상 모델의 장면 최대 길이를 초과합니다.')
         rows.append({**receipt, 'render_seconds': round(render, 6), 'video_seconds': supported[0]})
+    if version == 8 and sum(row['render_seconds'] for row in rows) > 60.001:
+        # Reserve the entire measured line and its tail; distribute only visual hold time.
+        floors = [math.ceil(max(min(4.0, scene.duration_seconds), row['seconds']/speed + .35) * 30)
+                  for scene, row in zip(story.scenes, rows, strict=True)]
+        desired = [round(row['render_seconds'] * 30) for row in rows]
+        slack = [frames - floor for frames, floor in zip(desired, floors, strict=True)]
+        available = 1800 - sum(floors)
+        if available >= 0 and sum(slack) > 0:
+            for row, floor, extra in zip(rows, floors, slack, strict=True):
+                frames = floor + extra * available // sum(slack)
+                row['render_seconds'] = round(frames / 30, 6)
+                row['video_seconds'] = next(length for length in model_durations if length * 30 >= frames)
     if version in (2, 3, 4, 5, 6, 7, 8) and sum(row['render_seconds'] for row in rows) > 60.001:
         raise ValueError('음성과 장면을 담으면 영상이 60초를 초과합니다. 대본을 조정하세요.')
     value = {'version': version, 'story_sha256': _hash(story.model_dump()), 'speed': speed,
