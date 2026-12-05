@@ -236,6 +236,20 @@ class CutEvidence(BaseModel):
     story_link: str = Field(min_length=2, max_length=180)
 
 
+def visual_quote_matches(evidence, field, cast_names):
+    if evidence in field:
+        return True
+    # A quotation may omit an appositive list: "세 명 — 루나, 핀, 도도 — 이".
+    # Only remove exact registered names. Keep actions, negation and prop positions verbatim.
+    def omit_names(match):
+        names = [name.strip() for name in match[1].split(',')]
+        if len(names) > 1 and len(names) == len(set(names)) and all(name in cast_names for name in names):
+            return ''
+        return match[0]
+    joined = re.sub(r'\s*—\s*([^—\n]{1,150})\s*—\s*(?=[이가을를은는의와과도])', omit_names, field)
+    return evidence in joined
+
+
 class SelectedScriptReview(SavedSelectedScriptReview):
     cuts: list[CutEvidence] = Field(min_length=1, max_length=7)
 
@@ -243,10 +257,11 @@ class SelectedScriptReview(SavedSelectedScriptReview):
         corrected = super().checked_story(story)
         if [cut.next_scene for cut in self.cuts] != list(range(2, len(corrected.scenes) + 1)):
             raise ValueError('인접 장면의 연결 근거를 빠짐없이 순서대로 확인하세요.')
+        names = {member.name for member in corrected.cast or ()}
         for cut in self.cuts:
             before, after = corrected.scenes[cut.next_scene-2:cut.next_scene]
             for evidence, scene in ((cut.preceding_evidence, before), (cut.following_evidence, after)):
-                if not any(evidence in field for field in (scene.visual, scene.movement)):
+                if not any(visual_quote_matches(evidence, field, names) for field in (scene.visual, scene.movement)):
                     raise ValueError(f'{cut.next_scene}번 전환의 근거가 수정된 화면·동작에 없습니다.')
         return corrected
 

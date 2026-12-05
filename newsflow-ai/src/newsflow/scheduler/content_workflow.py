@@ -362,6 +362,51 @@ class ContentWorkflow:
                 raise WorkflowError("예약 제작 기록을 확인하세요.")
             return deepcopy(row.options["content_workflow"])
 
+    def recover_saved_candidate_review(self, run_id):
+        """Revalidate the exact first response against the saved candidates, without a provider call."""
+        from sqlalchemy import select
+        from newsflow.db.models import APIRequestReservation, ProductionSchedule
+        from newsflow.trend.creative_pipeline import SelectedScriptReview, select_reviewed_candidate
+        with self.sessions.begin() as session:
+            session.connection().exec_driver_sql('BEGIN IMMEDIATE')
+            row = session.get(ScheduledRun, run_id)
+            policy = validate_authorization(session.get(ProductionSchedule, row.schedule_id), row)
+            flow = deepcopy(row.options['content_workflow'])
+            repair = flow.get('pending_repair') or {}
+            if (row.status not in {'running','failed'} or flow['state'] != 'authoring_failed'
+                    or stages_for(flow)[flow['stage']] != 'candidate_review'
+                    or policy.get('independent_review_enabled') is not True or repair.get('stage') != 'candidate_review'
+                    or not isinstance(repair.get('candidate'),dict)
+                    or flow.get('request_id') != stage_request_id(run_id, 'candidate_review', flow)):
+                return False
+            attempts = {repair['original'],flow['request_id']}
+            receipts = list(session.scalars(select(APIRequestReservation).where(APIRequestReservation.request_id.in_(attempts))))
+            if len(receipts) != 2 or any(r.status != 'failed' or not r.finished_at or r.test_only
+                    or r.provider != policy['analysis_provider'] or r.model != policy['analysis_model']
+                    or r.kind != 'script' for r in receipts):
+                return False
+            draft = flow['artifacts']['candidate_drafts']
+            if draft['video_id'] != flow['artifacts']['creative_ideas']['video_id']:
+                return False
+            try:
+                review = SelectedScriptReview.model_validate(repair['candidate'])
+                select_reviewed_candidate(draft['candidates'],review)
+            except (TypeError, ValueError):
+                return False
+            flow['artifacts']['candidate_review'] = {'video_id':draft['video_id'], 'review':review.model_dump(),
+                'request_id':repair['original'], 'locally_revalidated':True}
+            flow.setdefault('authoring_repairs',{})['candidate_review'] = {
+                'original':repair['original'], 'corrected':flow['request_id'], 'used':repair['original']}
+            flow.pop('pending_repair')
+            flow.pop('failure',None)
+            flow.update(stage=flow['stage']+1,state='ready')
+            row.options = {**row.options,'content_workflow':flow}
+            if row.status == 'failed':
+                row.status = 'dispatching'
+            row.updated_at, row.revision = utcnow(), row.revision+1
+            row.message = '저장된 대본 검사 응답을 검증해 다음 단계를 진행합니다.'
+            return True
+
     def recover_local_video_initialization(self, run_id: str) -> bool:
         """Resume only image-first journal setup; it never dispatches a provider."""
         from newsflow.db.models import ProductionSchedule
@@ -510,6 +555,8 @@ class ContentWorkflow:
                     # Keep the returned edit for local correction when the approved call is spent.
                     details['review_candidate'] = exc.candidate
                 self._finish(run_id, request_id, 'authoring_failed', details)
+                if stage == 'candidate_review' and self.recover_saved_candidate_review(run_id):
+                    return 'ready'
                 return 'authoring_failed'
             if stage in {'reference_analysis', 'reference_audio'} and isinstance(exc, TranscriptRateLimited):
                 self._finish(run_id, request_id, 'captions_rate_limited', None)
