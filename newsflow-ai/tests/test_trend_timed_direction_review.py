@@ -5,6 +5,17 @@ import pytest
 from newsflow.trend.timed_direction_review import TimedReview, align_multishot, review_input
 
 
+def test_claude_timed_review_keeps_positive_end_time_constraint_local():
+    from newsflow.character.authoring import wire_schema
+
+    end_time = wire_schema(TimedReview, 'claude_api')['$defs']['ShotCorrection']['properties']['end_seconds']
+    assert 'exclusiveMinimum' not in end_time
+    assert '"exclusiveMinimum": 0' in end_time['description']
+    correction = dict(scene_number=1, framing='손', action='건넨다', start_seconds=0, end_seconds=0)
+    with pytest.raises(ValueError):
+        TimedReview.model_validate(dict(checked_scenes=[1, 2], corrections=[correction]))
+
+
 def plan():
     return {
         'story': {'title':'우산', 'scenes': [

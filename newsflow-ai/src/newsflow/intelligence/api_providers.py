@@ -145,7 +145,7 @@ def _output_schema(model, *, claude=True) -> dict:
     """
     unsupported = {"minimum", "maximum", "minLength", "maxLength", "maxItems"}
     if claude:
-        unsupported.add("pattern")
+        unsupported.update({"pattern", "exclusiveMinimum", "exclusiveMaximum", "multipleOf"})
 
     def wire(value):
         if isinstance(value, list):
