@@ -113,6 +113,16 @@ def run_content(sessions, run_id, adapter):
         if status == 'completed':
             _set_status(sessions, run_id, 'completed', '제작 결과와 게시 초안을 확인하세요.')
             return 'completed'
+        if status == 'waiting_author':
+            _set_status(sessions, run_id, 'running', f"{_stage(flow._read(run_id))} 전송 대기 · 기존 API 요청 상태를 확인한 뒤 자동으로 이어갑니다.")
+            return 'waiting'
+        if status == 'authoring_not_sent':
+            saved = flow._read(run_id)
+            reason = saved.get('failure', {}).get('failure_reason')
+            detail = {'authentication_required':'인증을 확인하세요.', 'unresolved_requests':'기존 API 요청 기록을 확인하세요.',
+                      'settings':'모델 설정과 요청 한도를 확인하세요.'}.get(reason, '입력과 모델 설정을 확인하세요.')
+            _set_status(sessions, run_id, 'failed', f"{_stage(saved)} 요청 전 중단 · {detail}")
+            return 'failed'
         if status == 'waiting':
             _set_status(sessions, run_id, 'running', '영상 생성과 음성·자막 합성이 진행 중입니다.')
             return 'waiting'

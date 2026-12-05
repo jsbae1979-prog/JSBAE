@@ -702,6 +702,11 @@ class APIBudgetService:
             rows = list(session.scalars(select(APIRequestReservation).where(APIRequestReservation.provider == provider)))
             if character_operation is not None:
                 character_ids = unrelated_unknown_ids(rows, character_operation, previously_reviewed_ids(session, settings, rows))
+                from newsflow.scheduler.content_workflow import scoped_prior_ids
+                continued = scoped_prior_ids(session, rows, request_id, provider, model, kind)
+                if continued:
+                    character_ids.update(continued)
+                    bounds['reviewed_prior_ids'] = sorted(continued)
                 grant = _value(session, 'trend.review-once:' + request_id)
                 if grant:
                     from newsflow.scheduler.content_workflow import approved_review_prior

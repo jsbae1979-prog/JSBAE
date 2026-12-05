@@ -142,11 +142,14 @@ def trend_story_step(app, run_id, request_id, payload, *, stage='script'):
         context['authoring_repair'] = repair
     if stage == 'reference_analysis' and 'visual_image_sha256' in payload:
         context['visual_image_sha256'] = payload['visual_image_sha256']
+    from newsflow.scheduler.content_workflow import active_trend_run
+    run_token = active_trend_run.set(run_id)
     token = _REQUEST.set(context)
     try:
         yield production_payload
     finally:
         _REQUEST.reset(token)
+        active_trend_run.reset(run_token)
 
 
 class ScopedTrendAuthor:
@@ -171,6 +174,10 @@ class ScopedTrendAuthor:
             except Exception:
                 author = self.app.state.character_authoring
                 receipt = getattr(author, 'last_failure', None)
+                if (isinstance(receipt, dict) and receipt.get('dispatched') is False
+                        and receipt.get('response_received') is False and receipt.get('stage') in {'budget','preflight'}):
+                    from newsflow.scheduler.content_workflow import AuthoringNotSent
+                    raise AuthoringNotSent(receipt.get('reason') or 'preflight') from None
                 if isinstance(receipt, dict) and receipt.get('response_received') is True:
                     raise ConfirmedAuthoringFailure(receipt.get('reason'), receipt.get('validation_feedback'),
                         getattr(author, 'last_candidate', None)) from None

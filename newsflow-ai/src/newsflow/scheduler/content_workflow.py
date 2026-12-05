@@ -7,6 +7,7 @@ ScheduledRun row. Any stage that might have been dispatched is never replayed.
 from __future__ import annotations
 
 from copy import deepcopy
+from contextvars import ContextVar
 import json
 from decimal import Decimal, InvalidOperation
 from typing import Protocol
@@ -44,6 +45,92 @@ class WorkflowError(ValueError):
 
 
 REPAIR_STAGES = {'reference_analysis', 'creative_ideas', 'candidate_drafts', 'candidate_review', 'timed_review'}
+AUTHORING_STAGES = REPAIR_STAGES | {'script', 'scene_directions'}
+active_trend_run = ContextVar('active_trend_run', default=None)
+
+
+class AuthoringNotSent(Exception):
+    """The author explicitly reports a local refusal before transport."""
+
+
+def reviewed_prior_ids(session, row, policy, rows):
+    from newsflow.intelligence.api_settings import _unknown_fingerprint
+    from newsflow.db.models import AppSetting
+    review = session.get(AppSetting, 'trend.prior:' + row.id)
+    if not review:
+        return set()
+    grant = json.loads(review.value)
+    flow = row.options['content_workflow']
+    if (grant['video_id'] != policy.get('reference_video_id') or grant['limit'] != policy['limit']
+            or grant['provider'] != policy['analysis_provider'] or grant['model'] != policy['analysis_model']
+            or grant['held'] != flow.get('prior_exposure') or amount(flow['reserved']) < amount(grant['held'])):
+        return set()
+    return {r.id for r in rows if r.status == 'unknown' and r.finished_at and not r.test_only
+            and r.provider == grant['provider'] and r.model == grant['model']
+            and r.reserved_usd == grant['held'] and _unknown_fingerprint(r) == grant['fingerprint']}
+
+
+def scoped_prior_ids(session, rows, request_id, provider, model, kind):
+    from newsflow.db.models import ProductionSchedule
+    run_id = active_trend_run.get()
+    if not run_id or kind != 'script':
+        return set()
+    run = session.get(ScheduledRun, run_id)
+    if not run or run.status != 'running':
+        return set()
+    policy = validate_authorization(session.get(ProductionSchedule, run.schedule_id), run)
+    flow = run.options['content_workflow']
+    stage = stages_for(flow)[flow['stage']]
+    if (policy['mode'] != 'trend_shorts' or stage not in AUTHORING_STAGES or flow['state'] != 'inflight'
+            or flow['request_id'] != request_id or stage_request_id(run_id, stage, flow) != request_id
+            or provider != policy['analysis_provider'] or model != policy['analysis_model']
+            or amount(flow['reserved']) > amount(policy['limit'])):
+        return set()
+    return reviewed_prior_ids(session, run, policy, rows)
+
+
+def resume_reviewed_reference(sessions, *, run_id, video_id, limit, prior_run_id, prior_request, held, consent):
+    """Carry one other production's acknowledged maximum into this production's budget."""
+    from sqlalchemy import select
+    from newsflow.db.models import APIRequestReservation, AppSetting, ProductionSchedule
+    from newsflow.intelligence.api_settings import _unknown_fingerprint
+    from newsflow.trend.transcription_ledger import estimate
+    with sessions.begin() as session:
+        session.connection().exec_driver_sql('BEGIN IMMEDIATE')
+        row = session.get(ScheduledRun, run_id)
+        prior = session.get(ScheduledRun, prior_run_id)
+        if consent is not True or not row or not prior or run_id == prior_run_id or prior.status != 'completed':
+            raise WorkflowError('승인한 두 작품의 기록을 확인하세요.')
+        policy = validate_authorization(session.get(ProductionSchedule, row.schedule_id), row)
+        flow = deepcopy(row.options['content_workflow'])
+        original = authoring_request_id(run_id, 'reference_analysis')
+        previous = session.scalar(select(APIRequestReservation).where(APIRequestReservation.request_id == prior_request))
+        if (policy['mode'] != 'trend_shorts' or policy.get('reference_video_id') != video_id
+                or amount(policy['limit']) != amount(limit) or flow.get('pending_repair')
+                or set(flow['artifacts']) != {'discover','reference_audio'}
+                or flow['artifacts']['reference_audio'].get('video_id') != video_id
+                or stages_for(flow)[flow['stage']] != 'reference_analysis' or flow.get('request_id') != original
+                or not ((row.status == 'interrupted' and flow['state'] == 'unknown')
+                        or (row.status == 'running' and flow.get('waiting_author') and flow['state'] == 'ready'))
+                or prior_request != authoring_request_id(prior_run_id, 'timed_review')
+                or not previous or previous.status != 'unknown' or not previous.finished_at or previous.test_only
+                or previous.kind != 'script' or previous.provider != policy['analysis_provider']
+                or previous.model != policy['analysis_model'] or amount(previous.reserved_usd) != amount(held)
+                or session.scalar(select(APIRequestReservation.id).where(APIRequestReservation.request_id == original))
+                or session.get(AppSetting, 'trend.prior:' + run_id)):
+            raise WorkflowError('전송·비용·작품 상태가 달라 재개할 수 없습니다.')
+        # Discovery is free. Only the bounded transcription can have been sent so far.
+        audio = estimate(Decimal(240))
+        if not audio <= amount(flow['reserved']) or audio + amount(held) >= amount(limit):
+            raise WorkflowError('보관할 비용이 승인 범위와 다릅니다.')
+        grant = {'video_id':video_id, 'limit':policy['limit'], 'provider':previous.provider, 'model':previous.model,
+                 'prior_run_id':prior_run_id, 'fingerprint':_unknown_fingerprint(previous), 'held':previous.reserved_usd}
+        session.add(AppSetting(key='trend.prior:'+run_id, value=json.dumps(grant)))
+        flow.update(state='ready', prior_exposure=previous.reserved_usd, reserved=str(audio + amount(held)))
+        flow.pop('waiting_author', None)
+        row.options = {**row.options, 'content_workflow':flow}
+        row.status, row.message = 'dispatching', '확보한 음성과 화면으로 참조 분석을 이어갑니다.'
+        row.updated_at, row.revision = utcnow(), row.revision + 1
 
 
 def authoring_request_id(run_id, stage, repair=None):
@@ -317,6 +404,18 @@ class ContentWorkflow:
         if snapshot.get("state") != "ready" or index == len(stages):
             return str(snapshot.get("state", "unknown"))
         stage = stages[index]
+        if snapshot.get('waiting_author'):
+            from sqlalchemy import select
+            from newsflow.db.models import APIRequestReservation, ProductionSchedule
+            with self.sessions() as session:
+                row = session.get(ScheduledRun, run_id)
+                policy = validate_authorization(session.get(ProductionSchedule, row.schedule_id), row)
+                pending = list(session.scalars(select(APIRequestReservation).where(
+                    APIRequestReservation.provider == policy['analysis_provider'],
+                    APIRequestReservation.status.in_(('reserved', 'unknown')))))
+                reviewed = reviewed_prior_ids(session, row, policy, pending)
+                if any(r.id not in reviewed for r in pending):
+                    return 'waiting_author'
         context = deepcopy(snapshot)
         polled = None
         if stage == 'wait_video':
@@ -345,6 +444,7 @@ class ContentWorkflow:
                 raise WorkflowError("작업 상태가 변경됐습니다.")
             current.update(state="inflight", request_id=request_id,
                            reserved=str(amount(current["reserved"]) + quote))
+            current.pop('waiting_author', None)
             row.options = {**row.options, "content_workflow": current}
             row.updated_at, row.revision = utcnow(), row.revision + 1
         try:
@@ -353,6 +453,26 @@ class ContentWorkflow:
                 raise WorkflowError("제작 결과를 확인할 수 없습니다.")
         except Exception as exc:
             from newsflow.trend.transcript import TranscriptUnavailable, TranscriptRateLimited
+            if isinstance(exc, AuthoringNotSent) and stage in AUTHORING_STAGES:
+                from newsflow.db.models import APIRequestReservation
+                from sqlalchemy import select
+                with self.sessions.begin() as session:
+                    session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+                    row = session.get(ScheduledRun, run_id)
+                    current = deepcopy(row.options['content_workflow'])
+                    receipt = session.scalar(select(APIRequestReservation.id).where(
+                        APIRequestReservation.request_id == request_id))
+                    if (receipt is None and current['state'] == 'inflight' and current['request_id'] == request_id):
+                        reason = str(exc)
+                        retry = reason == 'unresolved_requests' and current.get('last_preflight_retry') != request_id
+                        current.update(state='ready' if retry else 'authoring_not_sent',
+                                       reserved=str(amount(current['reserved']) - quote),
+                                       failure={'failure_reason': reason})
+                        if retry:
+                            current.update(waiting_author=True, last_preflight_retry=request_id)
+                        row.options = {**row.options, 'content_workflow': current}
+                        row.updated_at, row.revision = utcnow(), row.revision + 1
+                        return 'waiting_author' if retry else 'authoring_not_sent'
             if stage == 'script' and snapshot.get('independent_review_enabled') is True:
                 from newsflow.trend.creative_pipeline import CandidateSelectionError
                 failure = 'script_review_failed' if isinstance(exc, CandidateSelectionError) else 'script_save_failed'
@@ -466,6 +586,7 @@ class ContentWorkflow:
                     production['total'] = str(remaining)
                     production['video_reserve_usd'] = str(max(Decimal('0'), amount(production['video_reserve_usd']) - difference))
                 current["artifacts"][stage] = result
+                current.pop('failure', None)
                 current["stage"] += 1
                 if current["stage"] == len(stages):
                     state = "completed"
