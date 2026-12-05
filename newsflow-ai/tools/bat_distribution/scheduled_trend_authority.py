@@ -5,7 +5,7 @@ import json
 from threading import current_thread
 
 from newsflow.db.models import ScheduledRun, ProductionSchedule, AppSetting
-from newsflow.scheduler.content_workflow import validate_authorization, amount, WorkflowError, stages_for, ConfirmedAuthoringFailure, authoring_request_id
+from newsflow.scheduler.content_workflow import validate_authorization, amount, WorkflowError, stages_for, ConfirmedAuthoringFailure, stage_request_id
 from newsflow.trend.creative_brief import make_brief, production_audio_brief
 from newsflow.trend.reference import Reference
 from bat_distribution.character_authoring import _REQUEST
@@ -107,7 +107,7 @@ def trend_story_step(app, run_id, request_id, payload, *, stage='script'):
                 source['draft_id'], request_id=source['request_id'], expected_hash=source['plan_hash'])
             valid_payload = (policy.get('timed_review_enabled') is True
                              and source['draft_id'] == flow['artifacts']['script']['draft_id']
-                             and payload == review_input(plan, source['cues']))
+                             and payload == review_input(plan, source['cues'], flow.get('approved_timed_retry')))
         elif stage == 'scene_directions':
             from newsflow.trend.storage import TrendStorage
             draft_id = flow['artifacts']['script']['draft_id']
@@ -120,7 +120,7 @@ def trend_story_step(app, run_id, request_id, payload, *, stage='script'):
         valid = (policy['mode'] == 'trend_shorts' and flow['state'] == 'inflight'
                  and stages_for(flow)[flow['stage']] == stage
                  and (repair is None or policy.get('auto_authoring_repair') is True)
-                 and request_id == authoring_request_id(run_id, stage, repair) == flow['request_id']
+                 and request_id == stage_request_id(run_id, stage, flow) == flow['request_id']
                  and provider_for_model(policy['analysis_model']) == policy['analysis_provider']
                  and valid_payload and amount(flow['reserved']) <= amount(flow['limit']))
     except (IndexError, KeyError, TypeError, ValueError):

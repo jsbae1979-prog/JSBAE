@@ -55,6 +55,39 @@ def authoring_request_id(run_id, stage, repair=None):
     return uuid5(UUID(origin), 'schema-correction-1').hex
 
 
+def stage_request_id(run_id, stage, flow):
+    approval = flow.get('approved_timed_retry') if stage == 'timed_review' else None
+    if approval is None:
+        return authoring_request_id(run_id, stage, flow.get('pending_repair'))
+    original = authoring_request_id(run_id, stage)
+    if (flow.get('pending_repair') or approval['original'] != original
+            or approval['measured_plan'] != flow['artifacts']['narration_audio']['plan_hash']):
+        raise WorkflowError('승인한 연출 재검사 대상이 다릅니다.')
+    return uuid5(UUID(original), 'user-approved-timed-review-1').hex
+
+
+def approved_review_prior(session, grant, request_id, operation, rows, provider, model, upper, tokens):
+    """Match a one-time consent to the exact prior unknown and the new directed request."""
+    from newsflow.db.models import ProductionSchedule
+    from newsflow.intelligence.api_settings import _unknown_fingerprint
+    from newsflow.trend.timed_direction_review import TOKENS
+    run = session.get(ScheduledRun, grant['run_id'])
+    policy = validate_authorization(session.get(ProductionSchedule, run.schedule_id), run)
+    flow = run.options['content_workflow']
+    approval = flow['approved_timed_retry']
+    prior = next((row for row in rows if row.request_id == approval['original']), None)
+    if (not prior or prior.kind != 'script' or prior.test_only or prior.status != 'unknown'
+            or prior.finished_at is None or _unknown_fingerprint(prior) != grant['fingerprint']
+            or run.status != 'running' or flow['state'] != 'inflight'
+            or stages_for(flow)[flow['stage']] != 'timed_review' or not policy.get('timed_review_enabled')
+            or request_id != flow['request_id'] or request_id != stage_request_id(run.id, 'timed_review', flow)
+            or provider != prior.provider or model != prior.model or model != policy['analysis_model']
+            or operation['key'] != grant['operation_key'] or tokens != TOKENS
+            or upper > amount(approval['max_usd']) or amount(flow['reserved']) > amount(flow['limit'])):
+        raise WorkflowError('승인한 연출 검사와 원래 요청 또는 비용이 다릅니다.')
+    return prior
+
+
 class ConfirmedAuthoringFailure(Exception):
     """A provider response was received but could not be used."""
     def __init__(self, reason, feedback=None, candidate=None):
@@ -300,7 +333,10 @@ class ContentWorkflow:
             raise WorkflowError("확인된 유료 요청 한도가 없습니다.")
         if amount(snapshot["reserved"]) + quote > amount(snapshot["limit"]):
             raise WorkflowError("작업당 한도를 초과합니다.")
-        request_id = authoring_request_id(run_id, stage, snapshot.get('pending_repair'))
+        if stage == 'timed_review' and snapshot.get('approved_timed_retry'):
+            if quote > amount(snapshot['approved_timed_retry']['max_usd']):
+                raise WorkflowError('연출 재검사 비용이 승인한 금액을 초과합니다.')
+        request_id = stage_request_id(run_id, stage, snapshot)
         with self.sessions.begin() as session:
             session.connection().exec_driver_sql("BEGIN IMMEDIATE")
             row = session.get(ScheduledRun, run_id)
@@ -344,11 +380,15 @@ class ContentWorkflow:
                 if exc.feedback:
                     details['validation_feedback'] = exc.feedback
                 if (stage in REPAIR_STAGES and snapshot.get('auto_authoring_repair') is True
-                        and not snapshot.get('pending_repair') and exc.reason in {'schema','json','output_limit'}):
+                        and not snapshot.get('pending_repair') and exc.reason in {'schema','json','output_limit'}
+                        and not (stage == 'timed_review' and snapshot.get('approved_timed_retry'))):
                     if amount(snapshot['reserved']) + quote * 2 > amount(snapshot['limit']):
                         details['repair_blocked'] = 'limit'
                     elif self._prepare_repair(run_id, stage, request_id, details, exc.candidate, quote):
                         return 'ready'
+                if stage == 'timed_review' and isinstance(exc.candidate, dict):
+                    # Keep the returned edit for local correction when the approved call is spent.
+                    details['review_candidate'] = exc.candidate
                 self._finish(run_id, request_id, 'authoring_failed', details)
                 return 'authoring_failed'
             if stage in {'reference_analysis', 'reference_audio'} and isinstance(exc, TranscriptRateLimited):

@@ -702,6 +702,13 @@ class APIBudgetService:
             rows = list(session.scalars(select(APIRequestReservation).where(APIRequestReservation.provider == provider)))
             if character_operation is not None:
                 character_ids = unrelated_unknown_ids(rows, character_operation, previously_reviewed_ids(session, settings, rows))
+                grant = _value(session, 'trend.review-once:' + request_id)
+                if grant:
+                    from newsflow.scheduler.content_workflow import approved_review_prior
+                    prior = approved_review_prior(session, json.loads(grant), request_id, character_operation,
+                                                  rows, provider, model, upper, max_output_tokens)
+                    character_ids.add(prior.id)
+                    bounds['reviewed_prior_request'] = prior.request_id
             posting_ids = set()
             if posting_copy:
                 from newsflow.publishing.request_scope import validate_posting_request, reviewed_character_unknowns

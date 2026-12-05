@@ -27,8 +27,8 @@ TOKENS = 3000
 class ShotCorrection(BaseModel):
     model_config = ConfigDict(extra='forbid', strict=True, str_strip_whitespace=True)
     scene_number: int = Field(ge=1, le=8)
-    framing: str = Field(min_length=1, max_length=75)
-    action: str = Field(min_length=1, max_length=110)
+    framing: str = Field(min_length=1, max_length=140)
+    action: str = Field(min_length=1, max_length=320)
     start_seconds: float = Field(ge=0, allow_inf_nan=False)
     end_seconds: float = Field(gt=0, allow_inf_nan=False)
 
@@ -51,7 +51,7 @@ class TimedReview(BaseModel):
             seen.add(n)
 
 
-def review_input(plan, cues):
+def review_input(plan, cues, approval=None):
     scenes = []
     timing = plan['audio_timing']
     speed = timing['speed']
@@ -78,7 +78,12 @@ def review_input(plan, cues):
         scenes.append(dict(number=index+1, screen_seconds=limit, spoken_seconds=round(spoken, 3),
                            narration=scene['narration'], caption=scene['caption'], speech_cues=aligned,
                            visual=scene['visual'], movement=scene['movement'], direction=direction))
-    return dict(title=plan['story']['title'], scenes=scenes)
+    payload = dict(title=plan['story']['title'], scenes=scenes)
+    if approval is not None:
+        shot = ShotCorrection.model_validate(approval['shot'])
+        TimedReview(checked_scenes=list(range(1, len(scenes)+1)), corrections=[shot]).check_coverage(payload)
+        payload['locked_director_beat'] = shot.model_dump()
+    return payload
 
 
 def with_framing(prompt, framing):
@@ -89,11 +94,14 @@ def with_framing(prompt, framing):
 
 
 def with_timed_beat(prompt, edit):
-    from newsflow.character.kling import validate_video_prompt
+    from newsflow.character.kling import VIDEO_PROMPT_LIMIT, validate_video_prompt
     header, fields = prompt.rsplit('\n', 1)
     data = json.loads(fields)
     data['timed_beat'] = [edit['start_seconds'], edit['end_seconds'], edit['framing'], edit['action']]
     result = header + '\n' + json.dumps(data, ensure_ascii=False, separators=(',', ':'))
+    if len(result) > VIDEO_PROMPT_LIMIT and data.get('end_state') == data.get('movement') and 'end_state' in data:
+        data['end_state'] = 'Same as movement.'
+        result = header + '\n' + json.dumps(data, ensure_ascii=False, separators=(',', ':'))
     validate_video_prompt(result)
     return result
 
@@ -118,7 +126,11 @@ def align_multishot(single, proposed, beat):
 def apply_review(plan, payload, review):
     review.check_coverage(payload)
     result = deepcopy(plan)
-    for correction in review.corrections:
+    corrections = {row.scene_number: row for row in review.corrections}
+    if 'locked_director_beat' in payload:
+        locked = ShotCorrection.model_validate(payload['locked_director_beat'])
+        corrections[locked.scene_number] = locked
+    for correction in corrections.values():
         shot = result['scenes'][correction.scene_number - 1]
         edit = correction.model_dump(exclude={'scene_number'})
         shot['timed_beat'] = edit
@@ -135,7 +147,7 @@ def run_review(adapter, context, request_id):
     source = context['artifacts']['narration_audio']
     plan = adapter.storage.load_scene_plan(source['draft_id'], request_id=source['request_id'],
                                           expected_hash=source['plan_hash'])
-    payload = review_input(plan, source['cues'])
+    payload = review_input(plan, source['cues'], context.get('approved_timed_retry'))
     policy = adapter.policy
     available = Decimal(context['limit']) - Decimal(context['reserved'])
     prepared = context['artifacts']['prepare_video']
@@ -149,4 +161,5 @@ def run_review(adapter, context, request_id):
     corrected = apply_review(plan, payload, TimedReview.model_validate(review))
     artifact = adapter.storage.save_scene_plan(source['draft_id'], corrected, request_id=request_id)
     return dict(plan=artifact, original_plan={k: source[k] for k in ('draft_id','request_id','plan_hash')},
-                checked_scenes=review.checked_scenes, corrections=[e.scene_number for e in review.corrections])
+                checked_scenes=review.checked_scenes,
+                corrections=[s['position']+1 for s in corrected['scenes'] if s.get('timed_beat')])
