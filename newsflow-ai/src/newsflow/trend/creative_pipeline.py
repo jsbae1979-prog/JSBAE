@@ -214,15 +214,41 @@ class ProductionScriptReview(IndependentReview):
         return self.final_check.apply_to(story)
 
 
-class SelectedScriptReview(BaseModel):
-    """Only the preselected script is sent for review on new productions."""
+class SavedSelectedScriptReview(BaseModel):
+    """Replay scripts reviewed before cut-by-cut evidence was recorded."""
     model_config = ConfigDict(extra='forbid', strict=True)
     final_check: FinalScriptCheck
 
     def apply_to(self, candidate):
         if self.final_check.candidate_id != candidate.id:
             raise ValueError('검사 응답이 점수로 확정한 대본과 다릅니다.')
-        return self.final_check.apply_to(candidate.story)
+        return self.checked_story(candidate.story)
+
+    def checked_story(self, story):
+        return self.final_check.apply_to(story)
+
+
+class CutEvidence(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True, str_strip_whitespace=True)
+    next_scene: int = Field(ge=2, le=8)
+    preceding_evidence: str = Field(min_length=2, max_length=110)
+    following_evidence: str = Field(min_length=2, max_length=110)
+    story_link: str = Field(min_length=2, max_length=180)
+
+
+class SelectedScriptReview(SavedSelectedScriptReview):
+    cuts: list[CutEvidence] = Field(min_length=1, max_length=7)
+
+    def checked_story(self, story):
+        corrected = super().checked_story(story)
+        if [cut.next_scene for cut in self.cuts] != list(range(2, len(corrected.scenes) + 1)):
+            raise ValueError('인접 장면의 연결 근거를 빠짐없이 순서대로 확인하세요.')
+        for cut in self.cuts:
+            before, after = corrected.scenes[cut.next_scene-2:cut.next_scene]
+            for evidence, scene in ((cut.preceding_evidence, before), (cut.following_evidence, after)):
+                if not any(evidence in field for field in (scene.visual, scene.movement)):
+                    raise ValueError(f'{cut.next_scene}번 전환의 근거가 수정된 화면·동작에 없습니다.')
+        return corrected
 
 
 class CandidateSelectionError(ValueError):
@@ -242,6 +268,14 @@ REVIEW_INSTRUCTION = (
     'or an empty corrections list if the script is ready. Give a short Korean reason for each change. '
     'Supply the full visual (up to 200 characters) and movement (up to 250), keeping existing quotes. '
     'Use null for unchanged narration or caption. Preserve cast, setting, total time and scene count. '
+    'Read the entire story as a viewer. What motivated the goal, what actually triggered the setback, '
+    'and which decision produced the ending? If a cause, change of ownership/material, or payoff exists '
+    'only in narration or in your explanation, repair the visible action in the affected scenes first. '
+    'A time jump or change of subject is valid when the viewer has a cue. Preserve deliberate reveals. '
+    'After applying all corrections, return cuts in order for every adjacent pair. next_scene is the '
+    '1-based number of the incoming scene. For each side quote a short exact substring from the final '
+    'visual or movement in that scene (preceding_evidence, following_evidence). In story_link briefly '
+    'explain in Korean why the next beat follows or how the viewer recognizes the transition. '
     'Never select or score an alternative script.'
 )
 
@@ -386,6 +420,10 @@ CANDIDATES_INSTRUCTION = (
     'Do not generate on-screen text in scene visuals.'
 )
 DRAFTS_INSTRUCTION = (CANDIDATES_INSTRUCTION +
+    'Build an observable chain from the opening goal through the setback to the payoff. Show what sets '
+    'events in motion and how the response changes the outcome. When an object matters, its material, '
+    'holder and physical state carry across shots until an action changes them. Let the ending show the '
+    'specific result of the character’s decision. Avoid stating a benefit the viewer cannot see. '
     ' For a clue carried between scenes, repeat one identifying detail and a familiar size reference '
     'in the scene visuals. Show any physical transformation as an action. Let a reaction follow '
     'the visible evidence; in the ending show what changed since the preceding shot. '
@@ -543,7 +581,10 @@ def _revised_story(story, edit):
 def select_reviewed_candidate(bundle, review):
     bundle = CandidateBundle.model_validate(bundle)
     if isinstance(review, SelectedScriptReview) or (isinstance(review, dict) and 'reviews' not in review):
-        audit = SelectedScriptReview.model_validate(review)
+        # Newly generated reviews must already pass SelectedScriptReview in the provider adapter.
+        schema = (SavedSelectedScriptReview if isinstance(review, dict) and 'cuts' not in review
+                  else SelectedScriptReview)
+        audit = schema.model_validate(review)
         chosen = select_candidate(bundle)
         return chosen.model_copy(update={'story': audit.apply_to(chosen)})
     review = IndependentReview.model_validate(review)

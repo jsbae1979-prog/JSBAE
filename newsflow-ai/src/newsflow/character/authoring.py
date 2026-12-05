@@ -530,7 +530,7 @@ class AuthoringAI:
                     selected = payload['selected_candidate']
                     if selected['id'] != result.final_check.candidate_id:
                         raise ValueError('확정된 대본과 검사 응답의 후보가 다릅니다.')
-                    result.final_check.apply_to(Story.model_validate(selected['story']))
+                    result.checked_story(Story.model_validate(selected['story']))
             except ValidationError:
                 from newsflow.trend.creative_pipeline import CandidateBundle, CandidatePair
                 if schema not in (CandidateBundle, CandidatePair):

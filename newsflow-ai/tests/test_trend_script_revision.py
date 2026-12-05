@@ -80,6 +80,9 @@ def test_api_checks_all_scenes_once_then_production_replays_applied_edits():
             dict(scene_number=1, visual='주원이 마른 흙을 본다.', movement='주원이 잎을 만진다.',
                  narration='잎이 축 늘어졌어요.', reason='시청자에게 들려주는 해요체로 통일'),
             {**proposed(), 'reason':'물기가 남은 흙을 보여 주어 앞 장면의 결과를 확인'}]}}
+    review['cuts'] = [
+        dict(next_scene=2, preceding_evidence='마른 흙', following_evidence='컵을 기울인다', story_link='마른 흙을 보고 물을 준다.'),
+        dict(next_scene=3, preceding_evidence='컵을 기울인다', following_evidence='물기 어린 흙', story_link='물을 부은 결과를 확인한다.')]
     requests = []
     class Author:
         def generate(self, instruction, payload, schema, options, **kwargs):
@@ -99,6 +102,21 @@ def test_api_checks_all_scenes_once_then_production_replays_applied_edits():
     assert chosen.story.scenes[1].model_dump() == bundle['candidates'][1]['story']['scenes'][1]
     assert chosen.story.scenes[2].movement == proposed()['movement']
     assert chosen.story.scenes[2].caption == '됐어!'
+
+
+def test_new_review_requires_visible_evidence_for_every_cut_and_replays_old_reviews():
+    from newsflow.trend.creative_pipeline import SelectedScriptReview
+    candidates = sample_candidates()
+    check = dict(candidate_id='A', checked_scenes=[1,2,3], corrections=[])
+    historical = {'final_check':check}
+    assert select_reviewed_candidate(candidates,historical).id == 'A'
+    with pytest.raises(ValueError):
+        SelectedScriptReview.model_validate(historical)
+    first = dict(next_scene=2, preceding_evidence='마른 흙', following_evidence='컵을 기울인다', story_link='물을 준다.')
+    last = dict(next_scene=3, preceding_evidence='컵을 기울인다', following_evidence='화분 옆', story_link='결과를 살핀다.')
+    for bad in ([first], [first,first], [last,first], [first,dict(last,following_evidence='결과를 살펴봅니다.')]):
+        with pytest.raises(ValueError):
+            select_reviewed_candidate(candidates,dict(historical,cuts=bad))
 
 
 @pytest.mark.parametrize('coverage,edits', [
