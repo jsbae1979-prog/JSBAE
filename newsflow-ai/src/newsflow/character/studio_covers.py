@@ -580,8 +580,10 @@ def change(studio, identifier, data):
             choice = data["choice"]
             info = read(folder, p)
             if choice == "prepare":
-                if not info and not on_finish(studio, folder, p):
-                    raise StudioError("썸네일을 만들지 못했습니다. 완성 영상과 저장 공간을 확인하세요.")
+                if not info:
+                    with studio.cover_work(p):
+                        if not on_finish(studio, folder, p):
+                            raise StudioError("썸네일을 만들지 못했습니다. 완성 영상과 저장 공간을 확인하세요.")
             elif choice in SLOTS and info:
                 if info["selected"] != choice:
                     info["selected"] = choice

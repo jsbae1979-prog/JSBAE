@@ -6,7 +6,7 @@ from playwright.sync_api import expect
 from test_model_picker_browser import browser
 from test_cloud_workspace_flow import local_server
 from test_single_workspace import video_fixture
-from test_library_selection_browser import open_trash, check_payload
+from test_library_selection_browser import open_trash, check_payload, track_posts
 from test_library_visibility_projections import publication_fixture
 from sqlalchemy import select
 from newsflow.db.models import AIUsage, APIRequestReservation, PublishJob, SocialMetric
@@ -29,7 +29,7 @@ def test_library_remove_restore_updates_creation_and_completed_publish_candidate
         context = browser.new_context(viewport={'width': 1366, 'height': 768})
         context.route('**/*', lambda route: route.continue_() if route.request.url.startswith(origin + '/') else route.abort())
         page = context.new_page(); posts = []; documents = []
-        page.on('request', lambda r: posts.append(r) if r.method == 'POST' else None)
+        track_posts(page, posts)
         page.on('request', lambda r: documents.append(r.url) if r.resource_type == 'document' else None)
         page.goto(origin + '/studio/create')
         page.evaluate('window.__syntheticSpaSentinel="preserved"')
@@ -92,7 +92,7 @@ def test_analytics_uses_confirmed_publication_only_and_keeps_all_cost_records(ap
         context = browser.new_context(viewport={'width': 1366, 'height': 768})
         context.route('**/*', lambda route: route.continue_() if route.request.url.startswith(origin + '/') else route.abort())
         page = context.new_page(); posts = []
-        page.on('request', lambda r: posts.append(r) if r.method == 'POST' else None)
+        track_posts(page, posts)
         page.goto(origin + '/studio/analytics')
         page.evaluate('window.__syntheticSpaSentinel="preserved"')
         cards = page.locator('.mg-performance-cards')

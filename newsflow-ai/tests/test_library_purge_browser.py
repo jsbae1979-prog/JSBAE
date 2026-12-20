@@ -1,3 +1,5 @@
+import json
+from urllib.parse import parse_qs
 from playwright.sync_api import expect
 from test_model_picker_browser import browser
 from test_cloud_workspace_flow import local_server
@@ -10,7 +12,7 @@ def test_trash_multiple_selection_confirmation_cancel_then_purge_synthetic_only(
         context=browser.new_context(viewport={'width':1366,'height':900})
         context.route('**/*',lambda r:r.continue_() if r.request.url.startswith(origin+'/') else r.abort())
         page=context.new_page();posts=[];errors=[]
-        page.on('request',lambda r:posts.append(r.url) if r.method=='POST' else None)
+        page.on('request',lambda r:posts.append(r) if r.method=='POST' else None)
         page.on('pageerror',lambda e:errors.append(str(e)))
         page.goto(origin+'/studio/library')
         trash=page.locator('.mg-library-trash').filter(has=page.get_by_text('라이브러리 휴지통 · 5개',exact=True))
@@ -27,7 +29,16 @@ def test_trash_multiple_selection_confirmation_cancel_then_purge_synthetic_only(
         dialog.get_by_role('button',name='완전 삭제',exact=True).click()
         expect(page.get_by_text('라이브러리 휴지통 · 3개',exact=True)).to_be_visible()
         expect(page.locator('.mg-library-trash').filter(has=page.get_by_text('라이브러리 휴지통 · 3개',exact=True)).get_by_role('checkbox')).to_have_count(3)
-        assert len(posts)==1 and posts[0].endswith('/api/studio/library/purge') and not errors
+        # Purge confirms each result before sending the next item. No duplicates.
+        assert len(posts) == 2 and not errors
+        removed = []
+        for request in posts:
+            assert request.url.endswith('/api/studio/library/purge')
+            form = parse_qs(request.post_data)
+            assert form['confirm'] == ['true'] and form['csrf_token']
+            item, = json.loads(form['items'][0])
+            removed.append(item)
+        assert set(removed) == {ids[3], ids[4]}
         page.reload();expect(page.get_by_text('라이브러리 휴지통 · 3개',exact=True)).to_be_visible()
         context.close()
 

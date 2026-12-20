@@ -300,3 +300,67 @@ def test_no_recovery_for_unrelated_or_uncommitted_output(movie, monkeypatch):
     save(folder, p)
     store.recover_covers().result(timeout=10)
     assert not covers.record(folder, p).exists()
+
+
+@pytest.mark.parametrize("trigger", ["prepare", "finish", "recover"])
+def test_visibility_during_thumbnail_generation_is_reversible(movie, client, monkeypatch, trigger):
+    """Pause a real cover job under worker.lock, then hide and restore its completed movie."""
+    import json
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from test_video_covers import pair
+
+    store, p, folder = movie
+    identifier = p["id"]
+    key = "character-studio:" + identifier
+    p["auto_cover_version"] = p["output_sha256"]
+    save(folder, p)
+    route = "/api/studio/modules/library?section=items"
+    token = client.get(route).json()["csrfToken"]
+    started, resume = Event(), Event()
+
+    def prepare(directory, project, film, *, simple=False):
+        started.set()
+        assert resume.wait(15)
+        pair(SimpleNamespace(folder=directory, project=project))
+
+    monkeypatch.setattr(covers, "ensure", prepare)
+
+    def generate():
+        if trigger == "prepare":
+            store.command(identifier, "set-cover", {"choice": "prepare", "version": p["output_sha256"]})
+        elif trigger == "recover":
+            store._repair_missing_covers()
+        else:
+            with FileLock(folder / "worker.lock"):
+                store._save_movie(folder, p)
+
+    def visible():
+        return any(row["id"] == key for row in client.get(route).json()["projects"])
+
+    def post(action, *keys):
+        return client.post("/api/studio/library/" + action, data=dict(
+            csrf_token=token, items=json.dumps(keys), confirm="true"), headers={"Origin": "http://127.0.0.1"})
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        work = pool.submit(generate)
+        try:
+            assert started.wait(5)
+            original = (folder / "project.json").read_bytes()
+            assert store.has_active_work() and visible()
+            assert post("remove", key, "character-studio:" + "f"*32).status_code == 404
+            assert visible()
+            assert post("remove", key).status_code == 200
+            assert not visible()
+            assert post("restore", key).status_code == 200
+            assert visible()
+            assert post("remove", key).status_code == 200
+            assert not work.done()
+        finally:
+            resume.set()
+        work.result(timeout=10)
+    assert not visible() and covers.read(folder, p)["selected"] == "a"
+    assert (folder / "project.json").read_bytes() == original
+    assert sha256((folder / p["output"]).read_bytes()).hexdigest() == p["output_sha256"]
+    assert not store.has_active_work()
+    assert post("restore", key).status_code == 200 and visible()

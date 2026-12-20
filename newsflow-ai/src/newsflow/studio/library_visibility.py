@@ -3,7 +3,7 @@ from contextlib import ExitStack
 import json
 import re
 
-from filelock import FileLock, Timeout
+from filelock import Timeout
 from sqlalchemy import select
 
 from newsflow.character.schema import CharacterError
@@ -114,12 +114,11 @@ class LibraryVisibility:
                 if any(x.startswith('character:') for x in identifiers):
                     stack.enter_context(self.character.lock())
                 for item in sorted(x for x in identifiers if STUDIO_ITEM.fullmatch(x)):
-                    from newsflow.character.registry import safe_path
                     try:
                         folder = self.studio.folder(item.split(':')[1])
                         if not folder.is_dir():
                             raise LibraryVisibilityError('missing')
-                        stack.enter_context(FileLock(safe_path(folder / 'worker.lock', folder), timeout=0))
+                        stack.enter_context(self.studio.library_access(item.split(':')[1]))
                     except (OSError, CharacterError) as exc:
                         if isinstance(exc, Timeout):
                             raise
