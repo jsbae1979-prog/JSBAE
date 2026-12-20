@@ -5,7 +5,7 @@ import hashlib,json
 import pytest
 from sqlalchemy import select
 from filelock import FileLock
-from newsflow.db.models import WorkspaceRemoval,ImagePost,IntelligenceRun,PublishDraft
+from newsflow.db.models import WorkspaceRemoval,ImagePost,IntelligenceRun,PublishDraft,PublishJob
 from newsflow.studio.library_purge import LibraryPurge,PurgeError
 from newsflow.studio.library_visibility import LibraryVisibility
 from test_library_visibility import mixed,character,post,markers
@@ -55,19 +55,65 @@ def test_only_trashed_and_whole_selection_validate_before_unlink(app,client):
     assert markers(app)==before and all(p.read_bytes()==v for p,v in files.items())
     assert purge(client,[ids[0]],confirm='false').status_code==422
 
-def test_published_or_prepared_video_blocks_all_files(app,client):
-    ids=ready(app);render=int(ids[0].split(':')[1])
+@pytest.mark.parametrize('state', ['local_draft', 'validated', 'uploaded'])
+def test_published_or_prepared_video_blocks_all_files(app, client, state):
+    ids = ready(app)
+    render = int(ids[0].split(':')[1])
     with app.state.sessions.begin() as session:
-        session.add(PublishDraft(render_job_id=render,platform='youtube',title='Synthetic',description='',hashtags=[],sources={},media_sha256='a'*64))
-    before=markers(app)
-    response=purge(client,[ids[3],ids[0]])
-    assert response.status_code==409 and markers(app)==before
+        draft = PublishDraft(render_job_id=render, platform='youtube', title='Synthetic',
+                             state='unvalidated' if state == 'uploaded' else state,
+                             description='', hashtags=[], sources={}, media_sha256='a'*64)
+        session.add(draft)
+        if state == 'uploaded':
+            session.flush()
+            session.add(PublishJob(draft_id=draft.id, platform='youtube', status='uploaded',
+                                   message='Synthetic', idempotency_key=uuid4().hex))
+    before = markers(app)
+    response = purge(client, [ids[3], ids[0]])
+    assert response.status_code == 409 and markers(app) == before
+    assert (app.state.character.folder(ids[3].split(':')[1]) / 'reference.png').is_file()
 
-def test_unknown_or_active_character_cannot_purge(app,client):
-    item=character(app,'submission_unknown','unknown');LibraryVisibility(app.state.sessions,app.state.character).change([item],hidden=True)
-    assert purge(client,[item]).status_code==409
-    job=app.state.character.read(item.split(':')[1]);job['state']='composing';job['scenes']=[];app.state.character.save(job)
-    assert purge(client,[item]).status_code==409
+
+def test_unvalidated_draft_is_blocked_when_local_video_is_purged(app, client):
+    ids = ready(app)
+    with app.state.sessions.begin() as session:
+        draft = PublishDraft(render_job_id=int(ids[0].split(':')[1]), platform='youtube',
+                             title='Synthetic', description='', hashtags=[], sources={}, media_sha256='a'*64)
+        session.add(draft)
+        session.flush()
+        key, revision = draft.id, draft.revision
+        assert draft.state == 'unvalidated'
+    assert purge(client, [ids[0]]).status_code == 200
+    with app.state.sessions() as session:
+        draft = session.get(PublishDraft, key)
+        assert draft.state == 'blocked' and draft.revision == revision + 1
+
+
+def test_inactive_unknown_character_preserves_provider_record_after_local_purge(app, client):
+    item = character(app, 'submission_unknown', 'unknown')
+    LibraryVisibility(app.state.sessions, app.state.character).change([item], hidden=True)
+    folder = app.state.character.folder(item.split(':')[1])
+    before = (folder / 'jobs.json').read_bytes()
+    assert (folder / 'reference.png').is_file()
+    assert purge(client, [item]).status_code == 200
+    assert (folder / 'jobs.json').read_bytes() == before
+    assert not (folder / 'reference.png').exists()
+
+
+@pytest.mark.parametrize('state, scene', [('composing', 'unknown'), ('submission_unknown', 'submitted')])
+def test_active_character_or_scene_cannot_purge(app, client, state, scene):
+    item = character(app, 'submission_unknown', 'unknown')
+    LibraryVisibility(app.state.sessions, app.state.character).change([item], hidden=True)
+    service = app.state.character
+    identifier = item.split(':')[1]
+    job = service.read(identifier)
+    job['state'] = state
+    job['scenes'][0]['state'] = scene
+    service.save(job)
+    before = markers(app)
+    assert purge(client, [item]).status_code == 409
+    assert markers(app) == before and (service.folder(identifier) / 'reference.png').is_file()
+
 
 def test_failure_is_durable_manual_continuation_preserves_history(app,client,monkeypatch):
     ids=ready(app);real=Path.unlink;failed=[]

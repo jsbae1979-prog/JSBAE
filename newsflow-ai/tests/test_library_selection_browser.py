@@ -3,6 +3,9 @@ from copy import deepcopy
 from hashlib import sha256
 import json
 import os
+import shutil
+import subprocess
+from types import SimpleNamespace
 from pathlib import Path
 from urllib.parse import parse_qs
 from uuid import uuid4
@@ -10,6 +13,7 @@ from uuid import uuid4
 import pytest
 from playwright.sync_api import expect
 from test_model_picker_browser import browser
+from test_video_covers import pair
 from test_cloud_workspace_flow import local_server
 from test_character_episode_schema import image, profile, script
 from newsflow.character.kling import DEFAULTS, O3
@@ -19,15 +23,27 @@ from bat_distribution.operation import OperatingRequests
 CAPTURE_DIR = Path(os.environ['NEWSFLOW_LIBRARY_CAPTURE_DIR']) if os.environ.get('NEWSFLOW_LIBRARY_CAPTURE_DIR') else None
 
 
+@pytest.fixture(scope="module")
+def library_movies():
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        pytest.skip("Local FFmpeg required")
+    return [subprocess.check_output([
+        ffmpeg, "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+        f"color=c={color}:s=180x320:r=12:d=3", "-c:v", "libx264",
+        "-movflags", "frag_keyframe+empty_moov", "-f", "mp4", "pipe:1",
+    ]) for color in ("blue", "green", "red")]
+
+
 @pytest.fixture
-def library_data(app):
+def library_data(app, library_movies):
     state = app.state
     registry = CharacterRegistry(state.config.data_dir, state.image_studio)
     cases = []
-    for index, (name, color, species, status) in enumerate([
-        ('합성 토끼 하나', 'blue', 'rabbit', 'script_review'),
-        ('합성 토끼 둘', 'green', 'rabbit', 'clips_review'),
-        ('합성 고양이', 'red', 'cat', 'needs_script'),
+    for index, (name, color, species) in enumerate([
+        ('합성 토끼 하나', 'blue', 'rabbit'),
+        ('합성 토끼 둘', 'green', 'rabbit'),
+        ('합성 고양이', 'red', 'cat'),
     ]):
         raw = image(color)
         saved = registry.save(profile(name, species), state.image_studio.asset_bytes(raw))
@@ -35,9 +51,10 @@ def library_data(app):
             settings={**DEFAULTS, 'video_model': O3, 'native_resolution': 'std', 'duration': 15,
                       'sound': 'on', 'script_model': 'claude-sonnet-4-6'}, request_id=uuid4().hex, profile=saved)
         job = state.character.read(identifier)
-        if status != 'needs_script': job.update(script=script(15, name), prompts=[])
-        job.update(state=status, created_at=f'2026-10-01T0{index}:00:00+00:00')
-        job.setdefault('prompts', [])
+        clip = library_movies[index]
+        (state.character.folder(identifier) / 'final.mp4').write_bytes(clip)
+        job.update(script=script(15, name), prompts=[], output={'sha256': sha256(clip).hexdigest()})
+        job.update(state='completed', created_at=f'2026-10-01T0{index}:00:00+00:00')
         job['plan_hash'] = state.character.plan_hash(job); state.character.save(job)
         cases.append({'id': 'character:' + identifier, 'job_id': identifier,
                       'title': job['topic']})
@@ -50,14 +67,29 @@ def assert_sources_unchanged(app, data):
     assert {identifier: app.state.character.read(identifier) for identifier in data['jobs']} == data['jobs']
     assert {identifier: sha256((app.state.character.folder(identifier) / 'reference.png').read_bytes()).hexdigest()
             for identifier in data['media']} == data['media']
+    for identifier, job in data['jobs'].items():
+        original = app.state.character.folder(identifier) / 'final.mp4'
+        assert sha256(original.read_bytes()).hexdigest() == job['output']['sha256']
     assert data['registry'].list() == data['profiles']
+
+
+def track_posts(page, posts):
+    # Count actual mutations, excluding thumbnail preparation and page lifecycle requests.
+    def track(request):
+        if request.method != 'POST':
+            return
+        if '/api/studio/video-covers/' in request.url or request.url.endswith('/api/studio/session-stop'):
+            return
+        posts.append(request)
+
+    page.on('request', track)
 
 
 def open_library(browser, origin):
     context = browser.new_context(viewport={'width': 1366, 'height': 768})
     context.route('**/*', lambda route: route.continue_() if route.request.url.startswith(origin + '/') else route.abort())
     page = context.new_page(); posts = []; errors = []
-    page.on('request', lambda r: posts.append(r) if r.method == 'POST' else None)
+    track_posts(page, posts)
     page.on('pageerror', lambda error: errors.append(str(error)))
     page.goto(origin + '/studio/library')
     return context, page, posts, errors
@@ -100,7 +132,7 @@ def check_payload(request, endpoint, identifiers):
     assert payload['confirm'] == ['true'] and payload.get('csrf_token')
 
 
-def test_studio_shorts_select_delete_restore_without_changing_movie(app, browser):
+def test_studio_shorts_select_delete_restore_without_changing_movie(app, browser, library_movies):
     studio = app.state.character_studio
     sources = {}
     rows = []
@@ -108,10 +140,11 @@ def test_studio_shorts_select_delete_restore_without_changing_movie(app, browser
         ident = uuid4().hex
         folder = studio.folder(ident)
         folder.mkdir(parents=True)
-        clip = b"offline library test" + bytes([i])
+        clip = library_movies[i]
         title = f"단체 사진 {i + 1}"
-        data = dict(id=ident, title=title, status="complete", created_at="2026-12-19T00:00:00Z",
+        data = dict(id=ident, title=title, scenes=[], stage="complete", status="complete", created_at="2026-12-19T00:00:00Z",
                     output="final-2.mp4", output_sha256=sha256(clip).hexdigest())
+        pair(SimpleNamespace(folder=folder, project=data))
         sources[folder / "final-2.mp4"] = clip
         sources[folder / "project.json"] = json.dumps(data).encode()
         rows.append(dict(id="character-studio:" + ident, title=title))
@@ -258,7 +291,7 @@ def test_failed_library_change_keeps_selection_or_trash_without_retry(app, brows
         else:
             trash = open_trash(page)
             trash.get_by_role('button', name=target['title'] + ' 복원', exact=True).click()
-            expect(page.get_by_role('alert')).to_have_text('진행 중이거나 상태가 변경된 항목이 있습니다. 목록을 새로고침해 확인하세요.')
+            expect(page.locator('.mg-alert[role=alert]')).to_have_text('진행 중이거나 상태가 변경된 항목이 있습니다. 목록을 새로고침해 확인하세요.')
             expect(trash.get_by_role('button', name=target['title'] + ' 복원', exact=True)).to_be_visible()
             expect(card(page, target)).to_have_count(0)
         assert len(posts) == prior_posts + 1

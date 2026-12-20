@@ -68,6 +68,14 @@ def mixed(app):
 
 def test_all_types_hide_active_workspace_restore_and_preserve_every_original(app, client):
     ids, files = mixed(app)
+    service = app.state.character
+    identifier = ids[3].split(':')[1]
+    movie = service.folder(identifier) / 'final.mp4'
+    movie.write_bytes(b'SYNTHETIC_LIBRARY_COMPLETE')
+    job = service.read(identifier)
+    job.update(state='completed', output={'sha256': hashlib.sha256(movie.read_bytes()).hexdigest()})
+    service.save(job)
+    files = {path: path.read_bytes() for path in [*files, movie]}
     workspace = client.get('/api/studio/workspace').json()['projects']
     before = client.get('/api/studio/modules/library').json()
     assert before['libraryRemovalAvailable'] is True
@@ -79,7 +87,7 @@ def test_all_types_hide_active_workspace_restore_and_preserve_every_original(app
     after = client.get('/api/studio/modules/library').json()
     assert after['projects'] == [] and after['collections']['ownedReferences'] == []
     assert {x['id'] for x in after['collections']['libraryRemoved']} == set(ids)
-    assert all(set(x) == {'id','title','kind','updatedAt','technicalStatus'}
+    assert all(set(x) == {'id','title','kind','updatedAt','technicalStatus','purgeable'} and x['purgeable'] is True
                and x['technicalStatus'] == 'hidden' for x in after['collections']['libraryRemoved'])
     assert after['collections']['removed'] == before['collections']['removed']
     assert all('library:' not in row['key'] for row in after['collections']['removed'])

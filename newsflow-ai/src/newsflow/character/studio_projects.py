@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from contextvars import copy_context
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
@@ -459,7 +460,45 @@ class StudioProjects:
         self._mutex = Lock()
         self._futures = {}
         self._finished_cards = {}
-        self._cover_jobs = set()
+        self._cover_jobs = {}
+
+    @contextmanager
+    def cover_work(self, project):
+        """Only after the movie is committed, and while the caller owns worker.lock."""
+        job = (project["id"], studio_covers.version(project))
+        gate = Lock()
+        with self._mutex:
+            self._cover_jobs[job] = gate
+        try:
+            yield
+        finally:
+            # Finish any concurrent visibility transaction before giving up worker.lock.
+            with gate, self._mutex:
+                del self._cover_jobs[job]
+                self._finished_cards.pop(project["id"], None)
+
+    @contextmanager
+    def library_access(self, identifier):
+        """Guard reversible visibility only. Never use this for purge or project writes."""
+        folder = self.folder(identifier)
+        lock = FileLock(safe_path(folder / "worker.lock", folder), timeout=0)
+        with self._mutex:
+            job = next((key for key in self._cover_jobs if key[0] == identifier), None)
+            gate = self._cover_jobs.get(job)
+        if gate is not None:
+            with gate:
+                with self._mutex:
+                    active = self._cover_jobs.get(job) is gate
+                if active:
+                    # The thumbnail worker owns worker.lock until we leave this gate.
+                    current = self.read(identifier)
+                    if current.get("status") != "complete" or studio_covers.version(current) != job[1]:
+                        raise Timeout(str(lock.lock_file))
+                    yield
+                    return
+        # Foreign workers and actual edits keep their original exclusion.
+        with lock:
+            yield
 
     def _save_movie(self, folder, p, *, recovery=False):
         """Under worker.lock, commit the movie before doing interruptible local cover work."""
@@ -468,18 +507,11 @@ class StudioProjects:
             if not recovery:
                 save(folder, p)
             return
-        job = (p["id"], target)
-        with self._mutex:
-            self._cover_jobs.add(job)
-        try:
-            if not recovery:
-                p["auto_cover_version"] = target
-                save(folder, p)
+        if not recovery:
+            p["auto_cover_version"] = target
+            save(folder, p)
+        with self.cover_work(p):
             studio_covers.on_finish(self, folder, p)
-        finally:
-            with self._mutex:
-                self._cover_jobs.discard(job)
-                self._finished_cards.pop(p["id"], None)
 
     def recover_covers(self):
         """One local startup sweep. Never submit or resume project work here."""
