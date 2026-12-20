@@ -99,12 +99,14 @@ def test_selected_account_and_image_publish_use_fake_only(app,browser,connected,
         ctx=context(browser,origin);page=ctx.new_page()
         page.goto(origin+'/studio/publishing')
         page.locator('.mg-publish-list').get_by_role('button').filter(has_text='합성 게시물').click()
-        panel=page.locator('section').filter(has=page.get_by_role('heading',name='Facebook · Instagram 다중 계정 게시',exact=True)).last
-        expect(panel.get_by_role('checkbox',name='Facebook 페이지',exact=True)).to_have_count(2)
-        panel.get_by_role('checkbox',name='Facebook 페이지',exact=True).first.check()
+        page.get_by_role('radio',name='Facebook 페이지 게시 대상',exact=True).check()
+        account=page.get_by_role('combobox',name='게시 계정',exact=True)
+        expect(account.get_by_role('option')).to_have_count(3)
+        account.select_option(label='Synthetic 101')
+        panel=page.locator('.mg-meta-targets')
         button=panel.get_by_role('button',name='대상별 게시 준비 저장',exact=True)
         expect(button).to_be_disabled()
-        panel.get_by_role('checkbox',name='선택 계정·콘텐츠·문구와 권리·출처·AI 표시를 확인했습니다.',exact=True).check()
+        panel.get_by_role('checkbox',name='게시 계정·문구·권리 확인',exact=True).check()
         button.click()
         expect(panel.get_by_text('게시 준비',exact=True)).to_be_visible()
         assert len(publisher.list())==1 and not publisher.graph.calls
@@ -115,11 +117,15 @@ def test_selected_account_and_image_publish_use_fake_only(app,browser,connected,
         expect(panel.get_by_text('게시 완료',exact=True)).to_be_visible()
         assert len([r for r in publisher.graph.calls if r[0]=='POST'])==1
         selected=publisher.list()[0]['connectionId']
+        assert selected==ids[0]
         expected=next(a['pageId'] for a in accounts.accounts() if a['id']==selected)
         assert publisher.graph.calls[0][1]==expected+'/photos'
         panel.screenshot(path=str(tmp_path/'meta-publish.png'))
         page.locator('.mg-publish-list').get_by_role('button').filter(has_text='합성 뉴스 영상').click()
-        expect(panel.get_by_role('checkbox',name='Facebook 페이지',exact=True).first).not_to_be_checked()
+        video_target=page.get_by_role('radio',name='Facebook Reels 검토 대상',exact=True)
+        expect(video_target).not_to_be_checked()
+        video_target.check()
+        expect(panel.locator('label').filter(has_text='Facebook 페이지').get_by_role('checkbox').first).not_to_be_checked()
         expect(button).to_be_disabled()
         ctx.close()
 

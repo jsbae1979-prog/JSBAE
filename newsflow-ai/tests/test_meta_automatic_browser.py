@@ -46,15 +46,16 @@ def test_direct_facebook_ready_without_storage_and_upload_only_after_confirmatio
         ctx=context(browser,origin);page=ctx.new_page()
         page.goto(origin+"/studio/publishing")
         page.locator(".mg-publish-list").get_by_role("button").filter(has_text="합성 뉴스 영상").click()
-        panel=page.locator("section").filter(has=page.get_by_role("heading",name="Facebook · Instagram 다중 계정 게시",exact=True)).last
-        panel.get_by_role("checkbox",name="Facebook 페이지",exact=True).first.check()
-        panel.get_by_role("checkbox",name="선택 계정·콘텐츠·문구와 권리·출처·AI 표시를 확인했습니다.",exact=True).check()
+        page.get_by_role("radio",name="Facebook Reels 검토 대상",exact=True).check()
+        panel=page.locator(".mg-meta-targets")
+        panel.locator("label").filter(has_text="Facebook 페이지").get_by_role("checkbox").first.check()
+        panel.get_by_role("checkbox",name="게시 계정·문구·권리 확인",exact=True).check()
         panel.get_by_role("button",name="대상별 게시 준비 저장",exact=True).click()
         expect(panel.get_by_text("프로그램에서 Meta로 직접 업로드",exact=True)).to_be_visible()
         expect(panel.get_by_role("button",name="전송 승인 · 게시",exact=True)).to_be_enabled()
         expect(panel.get_by_text("고급 · 기존 파일별 주소 사용",exact=True)).to_have_count(0)
-        page.on("dialog",lambda dialog:dialog.dismiss())
-        panel.get_by_role("button",name="전송 승인 · 게시",exact=True).click()
+        # The send button itself is the explicit confirmation. Preparation
+        # must never reach the injected upload transport.
         assert publisher.list()[0]["state"]=="draft"
         panel.screenshot(path=str(tmp_path/"direct-upload-ready.png"))
         ctx.close()

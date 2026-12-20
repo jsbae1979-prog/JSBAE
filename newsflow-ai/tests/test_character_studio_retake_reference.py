@@ -23,7 +23,7 @@ def setup_retake(tmp_path):
     planned = [scene("s1"),scene("s2",seconds=5)]
     rows = [dict(id="s1",attempt=1,status="approved",seconds=3,last_frame=endpoint.name,last_frame_sha256=digest(endpoint)),
             dict(id="s2",attempt=1,status="approved",seconds=5,preview_asset="stored",voices=[])]
-    p = dict(id="a"*32,scenes=rows,plan={"scenes":planned,"cast":[],"world":{"visual_style":"warm"}},
+    p = dict(id="a"*32,brief={},scenes=rows,plan={"scenes":planned,"cast":[],"world":{"visual_style":"warm"}},
              ledger={},history=[],cast_assets={"pilot":"pilot-img"},config={"model":SEEDANCE})
     runtime.invalidate(p,"s2")
     row = rows[1]

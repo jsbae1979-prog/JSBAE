@@ -23,7 +23,7 @@ def test_replaced_endpoint_triggers_match_review_without_new_video(tmp_path, mon
         for s in scenes
     ]
     rows[1].update(clip=clip.name, sha256=digest(clip), review_parent_sha256="0" * 64)
-    project = {"id": "test", "config": {"model": "test", "director": "test"},
+    project = {"id": "test", "brief": {}, "config": {"model": "test", "director": "test"},
                "plan": {"scenes": scenes, "cast": [], "world": {"visual_style": "ink"}},
                "scenes": rows, "history": [], "ledger": {}}
     runtime = StudioRuntime.__new__(StudioRuntime)
