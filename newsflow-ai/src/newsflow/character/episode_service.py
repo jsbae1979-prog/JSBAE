@@ -107,7 +107,7 @@ class EpisodeFlow:
                 # Frozen per job, so a later setting change keeps this job's script valid.
                 job['story_format'] = load_story_format()
                 if job['story_format'] and job['story_format']['short_scenes'] and model.get('continuation_param'):
-                    job['continuity_policy'] = 'single_incident_v2'
+                    job['continuity_policy'] = 'single_incident_v3'
             if reference_only:job['character_reference_mode']='image_topic'
             if direct_video:
                 job.update(direct_video=True,direct_extension=direct_extension,state='script_review',script=dump(plan),
@@ -393,7 +393,7 @@ class EpisodeFlow:
             binary = str(FFmpegAdapter.executable('ffmpeg', s.ffmpeg))
             # Direct and new story continuity use the actual final decoded frame. Decode only
             # the final second, reverse that bounded tail and take its first frame.
-            exact_end = job.get('direct_video') or job.get('continuity_policy') == 'single_incident_v2'
+            exact_end = job.get('direct_video') or job.get('continuity_policy') in {'single_incident_v2', 'single_incident_v3'}
             tail = ['-sseof', '-1'] if exact_end else ['-sseof', '-0.1']
             filters = ['-vf', 'reverse'] if exact_end else []
             run([binary, '-nostdin', '-n', '-v', 'error', '-protocol_whitelist', 'file',
