@@ -118,7 +118,7 @@ class TikTokHTTP:
         self.synthetic = synthetic_connection is not None
 
     def request(self, operation: str, values: dict):
-        if not self.synthetic and not production_enabled():
+        if not self.synthetic and not (getattr(self,"desktop_enabled",False) or production_enabled()):
             raise TikTokError("blocked")
         paths = {"token": "/v2/oauth/token/", "revoke": "/v2/oauth/revoke/",
                  "identity": "/v2/user/info/?fields=open_id,display_name"}
@@ -166,7 +166,7 @@ class TikTokHTTP:
 
 class TikTokBrowser:
     def open(self, url: SecretStr):
-        if not production_enabled():
+        if not (getattr(self,"desktop_enabled",False) or production_enabled()):
             raise TikTokError("blocked")
         if not url.get_secret_value().startswith(AUTHORIZE + "?"):
             raise TikTokError("config")

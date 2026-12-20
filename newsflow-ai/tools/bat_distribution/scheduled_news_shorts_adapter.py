@@ -33,7 +33,13 @@ class NewsShortsAdapter(NewsImageAdapter):
             upper=APIBudgetService._cost({'prompt_tokens':MAX_REQUEST_BYTES,'completion_tokens':2200,'search_calls':0},_prices(setting))
             if upper > setting.request_limit_usd:
                 raise WorkflowError('대본 요청 한도를 확인하세요.')
-            return str(upper)
+            from newsflow.intelligence.provider import Options, prompt_version, prompt_options
+            tokens = prompt_options(Options(setting.model, max_tokens=2200), 'script', prompt_version()).max_tokens
+            writer = APIBudgetService._cost({'prompt_tokens':MAX_REQUEST_BYTES,'completion_tokens':tokens,'search_calls':0},_prices(setting))
+            review = APIBudgetService._cost({'prompt_tokens':MAX_REQUEST_BYTES,'completion_tokens':1800,'search_calls':0},_prices(setting))
+            if max(writer,review) > setting.request_limit_usd:
+                raise WorkflowError('대본 작성·원문 검사 비용 한도를 확인하세요.')
+            return str(writer + review)
         if stage == 'video': return self.video_steps.quote(context)
         raise WorkflowError('예약 제작 단계를 확인하세요.')
 
@@ -50,14 +56,17 @@ class NewsShortsAdapter(NewsImageAdapter):
                     raise WorkflowError('선정한 뉴스를 확인하세요.')
                 if analysis.provider!=self.policy['analysis_provider'] or analysis.options.get('model')!=self.policy['analysis_model']:
                     raise WorkflowError('뉴스 분석과 대본 모델이 다릅니다.')
-                ids=list(item['article_ids']);summary=str(item.get('summary') or '')
-            length=len(summary); duration=30 if length>180 else 25 if length>90 else 20
-            profile=asdict(replace(read_shortform(self.app.state.sessions),enabled=True,target_seconds=duration))
+                from newsflow.intelligence.news_running_time import coverage
+                ids=list(item['article_ids'])
+                duration=coverage(item, analysis.evidence.get('articles', []))['seconds']
+            profile=asdict(replace(read_shortform(self.app.state.sessions),enabled=True,target_seconds=duration)) if duration <= 35 else None
             provider,model=self.policy['analysis_provider'],self.policy['analysis_model']
             with script_step(self.analysis_access,self.run_id,provider,model,analysis_id):
                 service=self.analysis_access.service(None,provider)
                 draft_id=service.generate(analysis_id,duration,provider,True,Options(model,timeout=60,max_tokens=2200),
                                           article_ids=ids,shortform_profile=profile)
+                from newsflow.intelligence.news_source_review import verify_saved
+                verify_saved(service,draft_id)
             with self.app.state.sessions() as session:
                 draft=session.get(ContentDraft,draft_id)
                 if not draft or draft.duration!=duration:

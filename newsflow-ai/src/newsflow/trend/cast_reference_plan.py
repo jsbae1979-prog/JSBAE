@@ -23,6 +23,10 @@ def build(story, run_id):
     references=[]
     for position,(name,description) in enumerate(cast.items()):
         data={'name':name,'appearance':description,'style':story.visual_style}
+        member = next(p for p in story.cast if p.name == name)
+        if member.species:
+            data['species'] = member.species
+            data['framing'] = 'Three-quarter face and body, with both eyes, the muzzle and all distinctive markings clearly visible.'
         prompt=('Create a single original character reference portrait on a plain neutral background. '
                 'Show exactly the one specified character, including a clear full body, face, clothing, '
                 'fur or skin color, and accessories. Keep the described style and identity; '

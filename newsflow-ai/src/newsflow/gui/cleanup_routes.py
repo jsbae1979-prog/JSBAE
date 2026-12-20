@@ -29,7 +29,8 @@ def _library_visibility(request, items, confirm, *, hidden):
     if not confirm:
         raise HTTPException(422, "선택한 콘텐츠를 확인해 주세요.")
     try:
-        return LibraryVisibility(request.app.state.sessions, request.app.state.character).change(items, hidden=hidden)
+        state = request.app.state
+        return LibraryVisibility(state.sessions, state.character, state.character_studio).change(items, hidden=hidden)
     except LibraryVisibilityError as error:
         status, message = {
             'permanent': (409,'완전 삭제를 시작한 항목은 복원할 수 없습니다.'),

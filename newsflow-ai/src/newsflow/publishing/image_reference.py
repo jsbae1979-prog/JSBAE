@@ -36,7 +36,7 @@ def checked_references(raw, model):
 
 def multipart_edit(payload, raw):
     # Single-reference call shape remains compatible.
-    rows = checked_references(raw, payload['model'])
+    rows = checked_references(raw, payload.get('model'))
     boundary = "newsflow-" + uuid4().hex
     fields = []
     for key, value in payload.items():

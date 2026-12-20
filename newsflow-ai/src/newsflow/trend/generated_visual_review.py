@@ -26,7 +26,12 @@ class VisualReview(BaseModel):
     limitations: str = Field(min_length=1,max_length=250)
 
 
+REVIEW_OUTPUT_TOKENS = 2400
+
 INSTRUCTION = (
+    'Prioritize concrete defects. Allow distinct clothing and prop defects in the same scene. Keep summary and limitations to one short sentence each. '
+    'Compare a recurring_prop with its named source frame, including cuts between nonadjacent scenes. '
+    'Compare the final wide view with the establishing wide view: silhouette, support plane and outfit layers. A flat design becoming a projecting object or a coat changing on a cut is a distinct issue. Use the fixed support as a scale reference and compare distinctive markings across views. '
     'For every key change of state, distinguish visible cause from inferred outcome. If the '
     'consequence is visible without the scripted actor or contact, report missing evidence '
     'with its scene number. Track the object even after release: flag unexplained lift, travel, '
@@ -38,6 +43,10 @@ INSTRUCTION = (
     'as continuity; if a release is offscreen report that it cannot be verified. '
     'Review the supplied numbered contact sheet of generated video scenes against the original story. '
     'Each scene has three sampled frames: A near its beginning, B near the middle and C near its end. '
+    'Use the supplied shot boundaries and reviewed beats. For a continuous event, compare what '
+    'is held, fitted, attached or worn on each side of the cut. A finished object alone does not '
+    'establish how it was attached. If the intervening contact is not sampled, identify the '
+    'receiving scene and report uncertainty. Allow a time jump supported by the story. '
     'They are sparse samples: do not claim to have watched clips, heard audio, verified mouth '
     'movements, factual accuracy, or action between samples. Compare neighboring scene samples '
     'for conspicuous changes in subject size, position, appearance, and surroundings. '
@@ -46,6 +55,9 @@ INSTRUCTION = (
     'if the action is not visible in the samples, report uncertainty, not a certain failure. '
     'Check visible character identity, appearance and clothing between frames where the same named '
     'character is clearly present; flag obvious conflicting visible story or framing. '
+    'For recurring animals compare each later visible face with its first clearly visible face, even '
+    'across intervening shots. Check eye-mask direction, ear shape, muzzle and scale, and identify '
+    'both scene numbers on a mismatch. A hidden face is insufficient evidence of a match. '
     'Look for a recurring subject duplicated at two locations in the same frame, or simultaneously '
     'shown as a character and as its ordinary object form without support in the story. Compare '
     'the first two scenes for a visible new clue and the last two for a visible cause and result. '
@@ -68,6 +80,23 @@ INSTRUCTION = (
     'Each issue uses the displayed one-based scene number, an allowed kind, and a short Korean detail. '
     'Summarize in Korean and state the sampled-frame limitation. Do not claim guaranteed accuracy.'
 )
+
+
+def review_payload(plan, image):
+    boundaries = []
+    for index, (direction, shot) in enumerate(zip(plan['directions']['scenes'], plan['scenes'], strict=True)):
+        if direction['position'] != index or shot['position'] != index:
+            raise ValueError('장면 연출 순서를 확인하세요.')
+        entry = {key: direction[key] for key in ('start_state', 'end_state', 'location_link') if key in direction}
+        if direction.get('recurring_prop') and shot.get('prop_source_position') is not None:
+            entry['recurring_prop'] = dict(source_scene=shot['prop_source_position'] + 1,
+                                          appearance=direction['recurring_prop']['appearance'])
+        entry['scene'] = index + 1
+        if shot.get('timed_beat'):
+            entry['reviewed_beat'] = shot['timed_beat']
+        boundaries.append(entry)
+    return {'story': plan['story'], 'shot_boundaries': boundaries, 'scene_count': len(boundaries),
+            'image_sha256': hashlib.sha256(image).hexdigest()}
 
 
 def digest(path):

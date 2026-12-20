@@ -1,3 +1,4 @@
+import { VideoCovers } from "../VideoCovers";
 import { useEffect, useRef, useState } from "react";
 import LibraryTrash from "./LibraryTrash";
 import { Search, Grid2X2, List, Trash2, ArrowRight } from "lucide-react";
@@ -35,7 +36,7 @@ export default function Library({ c }: { c: Controller }) {
     cancelDelete = useRef<HTMLButtonElement>(null);
   const removalAvailable = c.view?.libraryRemovalAvailable === true && c.view.commandsAvailable && !!c.view.csrfToken;
   const canonicalId = (x: Item) => String(x.id ?? "");
-  const removable = (x: Item) => /^(?:feed:[1-9][0-9]*:[1-3]|(?:news|image|post):[1-9][0-9]*|character:[a-f0-9]{32}|reference:[a-z0-9-]{1,48})$/.test(canonicalId(x));
+  const removable = (x: Item) => /^(?:feed:[1-9][0-9]*:[1-3]|(?:news|image|post):[1-9][0-9]*|character(?:-studio)?:[a-f0-9]{32}|reference:[a-z0-9-]{1,48})$/.test(canonicalId(x));
   const locallyHidden = new Set(localRemoved.map(canonicalId));
   const references = c.view?.collections.ownedReferences ?? [];
   const own = (c.view?.projects ?? c.workspace?.projects ?? []).map(
@@ -58,6 +59,7 @@ export default function Library({ c }: { c: Controller }) {
         : String(b.updatedAt ?? "").localeCompare(a.updatedAt ?? ""),
     );
   const selected = rows.find((x) => x.key === chosen) ?? rows[0];
+  const studioCharacter = selected?.kind === "character" && /^character-studio:([a-f0-9]{32})$/.exec(String(selected.id));
   const eligible = rows.filter(removable);
   const selectedRows = eligible.filter((x) => checked.includes(x.key));
   const visibleKeys = eligible.map((x) => x.key).join("\n");
@@ -117,7 +119,7 @@ export default function Library({ c }: { c: Controller }) {
         new Set(accepted).size !== ids.length || !accepted.every((id) => typeof id === "string" && ids.includes(id)))
         throw Error("처리 결과를 확인하지 못했습니다. 다시 요청하기 전에 목록을 새로고침하세요.");
       if (action === "remove") {
-        setLocalRemoved((previous) => [...previous.filter((x) => !ids.includes(canonicalId(x))), ...items.map((x) => ({ ...x, updatedAt: new Date().toISOString(), technicalStatus: "hidden" }))]);
+        setLocalRemoved((previous) => [...previous.filter((x) => !ids.includes(canonicalId(x))), ...items.map((x) => ({ ...x, updatedAt: new Date().toISOString(), technicalStatus: "hidden", purgeable: !canonicalId(x).startsWith("character-studio:") && x.purgeable }))]);
         setLocalRestored((previous) => previous.filter((id) => !ids.includes(id)));
         setChecked((previous) => previous.filter((key) => !items.some((x) => x.key === key)));
         if (items.some((x) => x.key === chosen)) setChosen("");
@@ -285,6 +287,7 @@ export default function Library({ c }: { c: Controller }) {
                 url={selected.mediaUrl}
                 image={selected.kind === "image"}
               />
+              <VideoCovers url={selected.mediaUrl}/>
               <h3>{selected.title}</h3>
               <dl>
                 <dt>구분</dt>
@@ -304,6 +307,7 @@ export default function Library({ c }: { c: Controller }) {
                   <a
                     className="mg-button mg-primary"
                     href={
+                      studioCharacter ? "/studio/characters?project=" + studioCharacter[1] :
                       /^feed:[1-9][0-9]*:[1-3]$/.test(String(selected.id))
                         ? `/studio/images?mode=top3&batch_id=${String(selected.id).split(":")[1]}&rank=${String(selected.id).split(":")[2]}`
                         : String(selected.id).startsWith("post:")
@@ -335,7 +339,7 @@ export default function Library({ c }: { c: Controller }) {
                         검토 후 재사용
                       </Action>
                     )}
-                  {selected.kind !== "news" &&
+                  {selected.kind !== "news" && !studioCharacter &&
                     !String(selected.id).startsWith("post:") && !String(selected.id).startsWith("feed:") && (
                       <a
                         className="mg-button"

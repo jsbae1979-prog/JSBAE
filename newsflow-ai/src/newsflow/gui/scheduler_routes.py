@@ -225,7 +225,8 @@ def save_trend_shorts(request: Request, topic: str = Form(..., min_length=1, max
                       narration_enabled: bool = Form(True), preview_only: Annotated[bool, Form()] = False,
                       review_token: Annotated[str, Form(max_length=128)] = '',
                       art_style: Annotated[str, Form(max_length=32)] = '',
-                      restyle_source: Annotated[str, Form(max_length=32)] = ''):
+                      restyle_source: Annotated[str, Form(max_length=32)] = '',
+                      auto_narrator: Annotated[bool, Form()] = False):
     """Save a daily reservation or a single near-term run; no provider call here."""
     from sqlalchemy import select
     from newsflow.db.models import PlatformAccount
@@ -275,7 +276,15 @@ def save_trend_shorts(request: Request, topic: str = Form(..., min_length=1, max
     analysis, video = read_studio_settings(state.sessions), read_settings(state.sessions)
     model, voice = trend_video_model(state.sessions), preview_preferences(state.sessions)[0]
     tts = voice_settings(state.sessions)
-    if original and narration_enabled and original.get('narration_voice_id') not in (None, tts['voice_id']):
+    chosen_voice = tts['voice_id'] if narration_enabled else None
+    choices = {}
+    if original and original.get('narrator_choices'):
+        chosen_voice = result.get('narration_voice_id') or chosen_voice
+    elif auto_narrator and narration_enabled and not original:
+        from newsflow.trend.narrator import voice_choices
+        catalog = getattr(state, 'eleven_voice_catalog', None)
+        choices = voice_choices(catalog.cached()['voices'], chosen_voice) if catalog else {}
+    if original and not original.get('narrator_choices') and narration_enabled and original.get('narration_voice_id') not in (None, tts['voice_id']):
         raise HTTPException(422, '원본 내레이션 목소리를 선택한 뒤 재생성하세요.')
     if analysis['provider'] not in {'openai', 'claude_api'}:
         raise HTTPException(422, '스토리 생성 API를 확인하세요.')
@@ -309,12 +318,17 @@ def save_trend_shorts(request: Request, topic: str = Form(..., min_length=1, max
         maximum = estimate_video(settings, seconds or 60)['maximum']
         if not minimum or not maximum:
             raise HTTPException(422, '선택한 영상 모델의 예상 단가를 확인할 수 없습니다.')
-        summary = dict(reference=reference_video_id, narration=narration_enabled, model=image_model['label'],
+        from decimal import Decimal
+        from newsflow.trend.seedance_extend import PREVIEW_RATE_720P
+        # Until the shot plan is reviewed, show the higher of the two published rates.
+        maximum = str(max(Decimal(maximum),PREVIEW_RATE_720P * (seconds or 60)))
+        summary = dict(reference=reference_video_id, narration=narration_enabled,
+                       model=image_model['label']+' · 연속 동작은 Seedance 2.5 영상 연장',
                        minimum=minimum, maximum=maximum, limit=str(video.job_limit), analysis=analysis['model'],
                        image=image_selection['model'], quality=image_selection['quality'],
-                       art_style=art_style, restyle_source=restyle_source, seconds=seconds)
+                       art_style=art_style, restyle_source=restyle_source, seconds=seconds, auto_narrator=auto_narrator)
         binding = (summary, topic.strip(), tuple(platforms), account_id, model, image_selection.copy(),
-                   image_video_settings.copy(), analysis['provider'], tts['voice_id'] if narration_enabled else None)
+                   image_video_settings.copy(), analysis['provider'], chosen_voice, choices)
         token = _review_trend_start(binding, preview_only, review_token)
         if preview_only:
             return JSONResponse({**summary, 'review_token': token}, headers={'Cache-Control': 'no-store'})
@@ -330,8 +344,8 @@ def save_trend_shorts(request: Request, topic: str = Form(..., min_length=1, max
             reference_video_id=reference_video_id, reference_analysis_enabled=True, reference_audio_enabled=True,
             image_first_enabled=True, image_selection=image_selection, image_first_video_settings=image_video_settings,
             audio_first_enabled=True, creative_candidates_enabled=True, independent_review_enabled=True,
-            narration_enabled=narration_enabled, narration_voice_id=tts['voice_id'] if narration_enabled else None,
-            direct=run_once, art_style=art_style, restyle_source=restyle_source)
+            narration_enabled=narration_enabled, narration_voice_id=chosen_voice, narrator_choices=choices,
+            allow_video_extension=True, direct=run_once, art_style=art_style, restyle_source=restyle_source)
         state.scheduler.change(identifier, 1, 'enable')
     except ScheduleError as exc:
         raise HTTPException(422, str(exc)) from None
@@ -439,28 +453,159 @@ def state(request: Request, schedule_id: str, action: str = Form(max_length=10),
 
 
 @router.post('/schedules/runs/{run_id}/{action}')
-def command(request: Request, run_id: str, action: str, revision: int = Form(ge=1)) -> RedirectResponse:
+def command(request: Request, run_id: str, action: str, revision: int = Form(ge=1),
+            premise: str = Form('', max_length=250), cast_terms: str = Form('',max_length=185),
+            consent: bool = Form(False), reuse_draft: bool = Form(False), layout: bool = Form(False),
+            note: str = Form('',max_length=140), edits: str = Form('',max_length=1000), retake: bool = Form(False)) -> RedirectResponse:
     if action not in {'retry', 'cancel'}:
         raise HTTPException(404, '지원하지 않는 작업입니다.')
     try:
+        if retake:
+            if action!='retry' or not consent or layout or reuse_draft or note or edits or premise or cast_terms:
+                raise HTTPException(422,'확인된 장면만 교정할지 확인하세요.')
+            request.app.state.scheduler.retry(run_id,revision,opening_layout_only=True,retake_only=True)
+            return JSONResponse({'resumed':True})
+        if layout:
+            if action != 'retry' or not consent or premise or cast_terms or reuse_draft:
+                raise HTTPException(422,'첫 이미지로 장면을 재검사할지 확인하세요.')
+            if bool(note) != bool(edits):
+                raise HTTPException(422,'기준이 될 소품 위치와 수정할 표현을 함께 입력하세요.')
+            request.app.state.scheduler.retry(run_id,revision,opening_layout_only=True,landmark={'note':note,'edits':edits} if note else None)
+            return JSONResponse({'resumed':True})
+        if reuse_draft:
+            if action != 'retry' or not consent or premise or cast_terms:
+                raise HTTPException(422, '기존 대본으로 재개할지 확인하세요.')
+            request.app.state.scheduler.retry(run_id, revision)
+            return JSONResponse({'resumed': True})
+        if premise or cast_terms:
+            if action != 'retry' or not consent:
+                raise HTTPException(422, '수정한 주제와 기존 총 한도를 확인하세요.')
+            from newsflow.trend.editorial_recovery import EditorialBrief
+            brief = EditorialBrief(premise=premise, cast_terms=[word.strip() for word in cast_terms.split(',')])
+            request.app.state.scheduler.retry(run_id, revision, editorial_brief=brief.model_dump())
+            if 'application/json' in request.headers.get('accept', ''):
+                return JSONResponse({'resumed': True})
+            return go('/studio/create/trend')
         getattr(request.app.state.scheduler, action)(run_id, revision)
     except ScheduleError as exc:
         raise HTTPException(409, str(exc)) from None
+    except ValueError:
+        raise HTTPException(422, '수정할 주제와 등장인물을 확인하세요.') from None
     return go('/schedules')
 
 
 @router.get('/api/trend/runs/{run_id}/remaining-scenes')
-def review_remaining_scenes(request: Request, run_id: str):
+def review_remaining_scenes(request: Request, run_id: str, edit_story: bool = False,
+                           inspect_clip: bool = False, review_media: bool = False, crop_side: str = 'left'):
+    if inspect_clip or review_media:
+        from newsflow.db.models import ScheduledRun
+        from newsflow.trend.editorial_motion import candidate,local_clip
+        from fastapi.responses import FileResponse
+        with request.app.state.sessions() as session:
+            job=session.get(ScheduledRun,run_id)
+            clip=candidate(session,job)
+            if not clip:
+                from newsflow.trend import editorial_opening
+                opening=editorial_opening.candidate(session,job)
+                if opening:
+                    from fastapi.responses import Response
+                    if crop_side not in ('left','right'):
+                        raise HTTPException(422,'구도를 확인하세요.')
+                    if review_media:
+                        raw=editorial_opening.crop(request.app.state.image_studio,opening,crop_side)
+                        return Response(raw,media_type='image/png',headers={'Cache-Control':'private, no-store'})
+                    return page(request,'trend_review_opening.html',run_id=run_id,item=opening,side=crop_side)
+            if not clip:
+                raise HTTPException(409,'검토할 영상이 변경되었습니다.')
+            try:
+                path=local_clip(request.app.state.config.data_dir,run_id,clip)
+            except ValueError as exc:
+                raise HTTPException(409,str(exc)) from None
+            if review_media:
+                return FileResponse(path,media_type='video/mp4',headers={'Cache-Control':'private, no-store'})
+            return page(request,'trend_review_motion.html',run_id=run_id,clip=clip)
+    if edit_story:
+        from newsflow.db.models import ScheduledRun
+        from newsflow.scheduler.content_workflow import stages_for
+        with request.app.state.sessions() as session:
+            row = session.get(ScheduledRun, run_id)
+            flow = (row.options.get('content_workflow') or {}) if row else {}
+            if (not row or row.status != 'failed' or flow.get('mode') != 'trend_shorts'
+                    or flow.get('state') != 'authoring_failed' or stages_for(flow)[flow['stage']] != 'candidate_review'):
+                raise HTTPException(409, '대본 검사가 중단된 작업을 선택하세요.')
+            return page(request, 'trend_recover_story.html', run_id=run_id, revision=row.revision,
+                        limit=flow['limit'], reference=row.options['content_authorization']['topic'])
     try:
         review = request.app.state.scheduler.review_failed_scene(run_id)
     except ScheduleError:
         review = None
-    return JSONResponse({'review': review}, headers={'Cache-Control': 'no-store'})
+    from newsflow.db.models import ScheduledRun
+    from newsflow.scheduler.content_workflow import stages_for
+    from uuid import UUID, uuid5
+    editorial = None
+    with request.app.state.sessions() as session:
+        row = session.get(ScheduledRun, run_id)
+        flow = (row.options.get('content_workflow') or {}) if row else {}
+        if row and row.status == 'interrupted' and flow.get('mode') == 'trend_shorts':
+            from newsflow.trend.opening_layout import funded_result_repair, recover_opening, landmark_revision
+            from newsflow.db.models import ProductionSchedule
+            from newsflow.scheduler.content_workflow import validate_authorization
+            policy = validate_authorization(session.get(ProductionSchedule,row.schedule_id),row)
+            layout = recover_opening(session,row,policy,preview=True)
+            if layout:
+                editorial = {'id':row.id,'revision':row.revision,'layout':layout, 'limit':flow['limit']}
+            elif landmark_revision(session,row,policy):
+                editorial = {'id':row.id,'revision':row.revision,'landmark':True,'limit':flow['limit']}
+            else:
+                from newsflow.trend.editorial_motion import candidate
+                from newsflow.trend import editorial_opening
+                clip_review=candidate(session,row) or editorial_opening.candidate(session,row)
+                retake=({'position':clip_review['position'],'review_url':clip_review['review_url'],
+                         'detail':'저장된 영상에서 동작이 보이는지 직접 확인할 수 있습니다.'}
+                        if clip_review else funded_result_repair(session,row,policy,preview=True))
+                if retake:
+                    editorial={'id':row.id,'revision':row.revision,'retake':retake,'limit':flow['limit']}
+        if (row and row.status == 'failed' and flow.get('mode') == 'trend_shorts'
+                and flow.get('state') == 'authoring_failed' and stages_for(flow)[flow['stage']] == 'candidate_review'
+                and not session.get(ScheduledRun, uuid5(UUID(row.id), 'new-original-story-v1').hex)):
+            editorial = {'id': row.id, 'revision': row.revision, 'limit': flow['limit'],
+                         'can_reuse': bool(flow.get('editorial_brief'))}
+    return JSONResponse({'review': review, 'editorial': editorial}, headers={'Cache-Control': 'no-store'})
 
 
 @router.post('/api/trend/runs/{run_id}/remaining-scenes')
 def resume_remaining_scenes(request: Request, run_id: str, revision: int = Form(ge=1),
-                            binding: str = Form(min_length=64, max_length=64), consent: bool = Form(False)):
+                            binding: str = Form(min_length=64, max_length=64), consent: bool = Form(False),
+                            motion_reviewer: str = Form(''), seen_seconds: float = Form(0,ge=0,le=30),
+                            review_note: str = Form('',max_length=300), crop_side: str=Form('')):
+    if motion_reviewer:
+        from newsflow.db.models import ScheduledRun,ProductionSchedule
+        from newsflow.scheduler.content_workflow import validate_authorization
+        from newsflow.trend.editorial_motion import candidate,local_clip,confirm
+        with request.app.state.sessions.begin() as session:
+            session.connection().exec_driver_sql('BEGIN IMMEDIATE')
+            job=session.get(ScheduledRun,run_id)
+            if crop_side:
+                from newsflow.trend import editorial_opening
+                item=editorial_opening.candidate(session,job)
+                if not consent or not item or item['revision']!=revision or item['sha256']!=binding or crop_side not in ('left','right'):
+                    raise HTTPException(409,'검토할 시작 화면 또는 동의가 변경되었습니다.')
+                try:
+                    validate_authorization(session.get(ProductionSchedule,job.schedule_id),job)
+                    editorial_opening.confirm(session,job,item,request.app.state.image_studio,motion_reviewer,review_note,crop_side)
+                except ValueError as exc:
+                    raise HTTPException(422,str(exc)) from None
+                return go('/studio/create/trend')
+            clip=candidate(session,job)
+            if not consent or not clip or clip['revision']!=revision or clip['sha256']!=binding:
+                raise HTTPException(409,'검토할 영상 또는 동의 상태가 변경되었습니다.')
+            try:
+                validate_authorization(session.get(ProductionSchedule,job.schedule_id),job)
+                local_clip(request.app.state.config.data_dir,run_id,clip)
+                confirm(session,job,clip,motion_reviewer,seen_seconds,review_note)
+            except ValueError as exc:
+                raise HTTPException(422,str(exc)) from None
+        return go('/studio/create/trend')
     if not consent:
         raise HTTPException(422, '남은 장면의 제작 비용을 확인하세요.')
     try:

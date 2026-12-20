@@ -19,7 +19,8 @@ def validate(job,value):
     if connected:
         plans = job['precision']['plans']
         validate_connections(plans, model)
-        expected = motion_rows(job['precision']['common'],job['precision']['cast'],plans,selected,job.get('continuity_policy'))
+        expected = motion_rows(job['precision']['common'],job['precision']['cast'],plans,selected,job.get('continuity_policy'),
+                               reactions=job['precision'].get('audible_reactions',False))
         if len(story.scenes)!=len(plans) or job['prompts'] != expected or any((s.no,s.seconds,s.continuity,s.from_scene,s.action,s.camera)!=(p['no'],p['seconds'],p['connection'],p['no']-1 if p['connection']=='continue' else None,p['motion'],p['motion_camera']) for s,p in zip(story.scenes,plans)):
             raise CharacterError('media')
     if any(s.seconds not in duration_values(model) or (not connected and s.continuity!='cut') for s in story.scenes):
@@ -33,7 +34,8 @@ def handoff(service,w):
     if not scenes or any(s['state']!='confirmed' or not s['confirmed'] for s in scenes):
         raise ValueError('모든 장면 이미지를 먼저 확정하세요.')
     selected=check(w['video_settings'])
-    plan=motion_rows(w['common'],w['cast'],[s['plan'] for s in scenes],selected,w.get('continuity_policy'))
+    plan=motion_rows(w['common'],w['cast'],[s['plan'] for s in scenes],selected,w.get('continuity_policy'),
+                     reactions=w.get('audible_reactions',False))
     script={'schema_version':3,'plan':{'situation':w['common']['topic'],
         'escalation':'장면별 상황 전개','reaction':'캐릭터의 시각적 반응','punchline':'마지막 장면의 반전'},
         'title':w['common']['title'][:60],'hook_caption':'','end_caption':'',
@@ -84,6 +86,7 @@ def handoff(service,w):
             'day_limit':w['video_limit'],'duration':w['common']['duration'],'events':[], 'scenes':[],
             'reported_billed_usd':None,'made_for_kids':False,'studio_selection':w['video_settings'],
             'precision':{'work_id':w['id'],'images':evidence,'cast':deepcopy(w['cast']),
+                'audible_reactions':w.get('audible_reactions',False),
                 'common':deepcopy(w['common']),'source_hash':fingerprint([w['scenario'],evidence])},
             'text_costs':[], 'script_hash':fingerprint(script)}
         # Keep text budget reservations visible to the existing video budget guard.

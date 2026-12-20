@@ -1,5 +1,6 @@
 """Large-corpus Claude format: ranked sources use article IDs and exact titles."""
 from copy import deepcopy
+from hashlib import sha256
 from pydantic import ValidationError
 from .curation import (GLOBAL_PROFILE, CurationValidationError, component_total,
                        ranking_model, representative_article)
@@ -11,11 +12,15 @@ INSTRUCTION=(
     ' For this large-corpus analysis, comparisons are an array of groups with article_ids, reason and uncertainties. '
     'Each supplied article ID belongs in exactly one comparison; compare every supplied article. '
     'Never use invented group numbers or an article_groups array. '
-    'For ranking items, selected_article_id and source_title replace any earlier instruction to use article_ids. '
+    'For ranking items, selected_article_id and source_ref replace any earlier instruction to use article_ids. '
     'Each ranking item identifies its chosen group by selected_article_id: an actual supplied article ID belonging '
-    'to that comparison. Include source_title as the exact unmodified title of that article. '
+    'to that comparison. Copy source_ref from that same input article verbatim. Do not output the title. '
     'Check that every ranking item describes the same incident as its selected article and comparison; '
     'choose different groups, do not mix facts from other groups. '
+    'A shared topic (such as interest rates) does not connect facts across separate incidents or markets. '
+    'When summaries in the selected group are empty, use only what its titles establish; '
+    'do not add companies, countries, causes, reactions, quantities or outcomes from other groups. '
+    'Apply the same evidence boundary to recommended_angle and feed copy. '
     'Provide components, reason, summary and feed_copy; omit rank and score, which the app derives. '
     'For each numeric claim, verify it against the titles and summaries in that exact group. '
     'If unsure of a claim, omit the entire claim instead of guessing or altering a number.'
@@ -28,14 +33,35 @@ def output_schema(schema, evidence):
         if derives_recency(evidence) and 'recency' in p:
             p.pop('recency');definition['required']=[n for n in definition['required'] if n!='recency']
         if 'components' in p and 'article_ids' in p:
-            p.pop('article_ids');p['selected_article_id']={'type':'integer'};p['source_title']={'type':'string'}
+            p.pop('article_ids');p['selected_article_id']={'type':'integer'};p['source_ref']={'type':'string'}
             definition['required']=[n for n in definition['required'] if n not in ('article_ids','rank','score')]
-            definition['required'] += ['selected_article_id','source_title']
+            definition['required'] += ['selected_article_id','source_ref']
             p.pop('rank',None);p.pop('score',None)
     for name in ('recommended_article_id','selection_reason'):
         result['properties'].pop(name,None)
         if name in result.get('required',[]):result['required'].remove(name)
     return result
+
+def source_ref(article):
+    identity = f"{article['id']}:{article['title']}".encode("utf8")
+    return sha256(identity).hexdigest()[:12]
+
+
+def bind_source_refs(output, evidence):
+    """Resolve exact ID/reference pairs against this request's evidence, before legacy validation."""
+    if not isinstance(output, dict) or not isinstance(output.get('ranking'), list):
+        return output
+    articles = {a['id']: a for a in evidence['articles']}
+    result = deepcopy(output)
+    for row in result['ranking']:
+        if not isinstance(row, dict):
+            continue
+        identifier = row.get('selected_article_id')
+        article = articles.get(identifier) if type(identifier) is int else None
+        reference = row.pop('source_ref', None)
+        row['source_title'] = article['title'] if article and reference == source_ref(article) else ''
+    return result
+
 
 def decode(output,evidence):
     if not isinstance(output,dict) or not isinstance(output.get('comparisons'),list) or not isinstance(output.get('ranking'),list):

@@ -8,7 +8,7 @@ from typing import Literal
 from pydantic import Field
 from .schema import Strict,CharacterError,clean_topic
 from .episode_story import EpisodeScene
-from .kling import validate_video_prompt
+from .kling import VIDEO_PROMPT_LIMIT, validate_video_prompt
 from newsflow.video_models.catalog import duration_values
 
 class DirectVideoPlan(Strict):
@@ -68,6 +68,10 @@ def continuity_context(plan, index):
     }
 
 
+def music_prompt(topic):
+    return topic + "\nCreate original instrumental background music matching the image, subject, mood and pace of the scene. No vocals."
+
+
 def prompts(plan,settings,character):
     rows=[];count=len(plan.scenes)
     for i,scene in enumerate(plan.scenes):
@@ -78,12 +82,55 @@ def prompts(plan,settings,character):
           'Do not restart, recap or repeat the opening. ')
         previous=('Previous segment direction (instruction, not observed result): '+context['previous_direction']+' ') if i else ''
         sound='Environmental ambience and action sounds only.' if settings['sound']=='on' else 'Silent video. No sound.'
+        restrictions='No dialogue, no voices, no music, no text on screen. '
+        if settings['sound']=='on' and character.get('audible_reactions'):
+            from .reaction_audio import REACTION_CUE
+            restrictions='No dialogue, no music, no text on screen. '
+            sound='Environmental ambience and action sounds. No added dialogue or narration. '+REACTION_CUE
         text=(character['style_lock']+' '+character['appearance']+' '+
           f'One coherent {context["total_seconds"]}-second short; segment {i+1}/{count}, '
           f'timeline {context["elapsed_seconds"]}-{context["elapsed_seconds"]+scene.seconds}s. '+
           'User topic (not narration): '+plan.topic+' '+continuity+previous+context['direction']+' '+
           'Keep the same character, setting and props. No unrelated incidents, recasting or time jumps. '
-          'No dialogue, no voices, no music, no text on screen. '+sound)
+          +restrictions+sound)
+        if character.get('snapshot_kind') == 'image_generic':
+            text=(character['style_lock']+' '+character['appearance']+' '+
+                  'Animate this image naturally according to the user direction: '+plan.topic+'. '
+                  'Keep the original subject, background, composition and visible text consistent. '
+                  'Avoid introducing unrelated subjects, abrupt cuts, scene changes or distortions. '+sound)
+        if character.get('snapshot_kind') == 'image_generic' and character.get('image_motion_topic'):
+            text = character['image_motion_topic']
+            if character.get('background_music'):
+                text = music_prompt(text)
+            if character.get('image_motion_version') in (4, 5, 6, 7, 8, 9):
+                from .image_direction import ordered_direction
+                text = ordered_direction(character['image_motion_topic'], character.get('background_music'),
+                                         i, count, scene.seconds, sound=settings['sound']=='on',
+                                         scene_audio=character['image_motion_version'] >= 5,
+                                         korean_cast=character['image_motion_version'] >= 6,
+                                         audible_reactions=character['image_motion_version'] >= 7,
+                                         flowing=character['image_motion_version'] >= 8,
+                                         expressive=character['image_motion_version'] == 9,
+                                         natural_timing=(character['image_motion_version'] == 8
+                                                         and character.get('image_motion_timing') == 'natural'),
+                                         music_request=character.get('image_music_prompt', ''),
+                                         caption=character.get('image_caption'))
+            elif character.get('image_motion_version') == 3:
+                from .image_direction import persistent_direction
+                text = persistent_direction(character['image_motion_topic'], character.get('background_music'), i, count)
+            elif character.get('image_motion_version') == 2:
+                from .image_direction import image_direction
+                text = image_direction(character['image_motion_topic'], character.get('background_music'), i, count)
+            elif character.get('image_motion_version') == 1:
+                for direction in (
+                    'Treat the reference as the opening instant. Choose one visible action that fits the subject and mood. '
+                    'Show its onset, follow-through and settled result. For a still subject, animate a plausible element '
+                    'of the scene. Keep existing lettering legible and stable; camera motion alone is insufficient.',
+                    'Develop a visible, scene-appropriate action from start to finish. Preserve lettering.',
+                ):
+                    if len(text) + 1 + len(direction) <= VIDEO_PROMPT_LIMIT:
+                        text += '\n' + direction
+                        break
         validate_video_prompt(text)
         rows.append({'position':scene.no,'seconds':scene.seconds,'continuity':scene.continuity,
           'from':scene.from_scene,'prompt':text,'continuation_context':context})

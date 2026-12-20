@@ -60,10 +60,15 @@ class _Generation(ImageGenerationService):
                 if not limit and not active.get('manual_quote'):
                     raise PublishingError('설정에서 OpenAI 이미지 사용 승인과 작업당 한도를 저장하세요.')
                 refs=reference if isinstance(reference,list) else [reference] if reference is not None else []
-                if refs and (row.options.get('purpose') != 'trend_scene'
-                        or active.get('trend_reference_sha256') != [sha256(raw).hexdigest() for raw in refs]):
+                studio_quote = active.get('character_quote')
+                hashes = [sha256(raw).hexdigest() for raw in refs]
+                matching = ((row.options.get('purpose') == 'trend_scene' and active.get('trend_reference_sha256') == hashes)
+                            or (studio_quote is not None and (row.options.get('purpose') == 'character_scene'
+                                or row.options.get('purpose') == 'character_reference' and active.get('portrait_edit') is True)
+                                and active.get('character_reference_sha256') == hashes))
+                if refs and not matching:
                     raise PublishingError('승인된 장면의 참조 이미지를 확인하세요.')
-                estimate=rates.estimate(row.options['selection'],prompt,now=time.time(),reference_count=len(refs))
+                estimate=studio_quote or rates.estimate(row.options['selection'],prompt,now=time.time(),reference_count=len(refs))
                 if not active.get('manual_quote') and money(estimate['reserveUsd'])>money(limit):
                     raise PublishingError('이미지 예상 비용의 계획 예산이 설정된 작업 한도를 넘습니다. 품질·크기 또는 한도를 확인하세요.')
                 state={**estimate,'accountScope':scope,'limitUsd':limit,'billingStatus':'unconfirmed',

@@ -1,0 +1,11 @@
+.core-news-top3 > .ranked-news-item {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.ranked-news-item > .core-news-card { flex: 1; width: 100%; }
+.ranked-news-links { display: flex; flex-wrap: wrap; gap: 0 12px; padding: 3px 2px 0; }
+.ranked-news-links a { display: inline-flex; align-items: center; gap: 3px; min-height: 28px; font-size: 12px; }
+.ranked-news-links a:hover, .ranked-news-links a:focus-visible { text-decoration: underline; }
+.core-studio .ranked-news-item:nth-child(2) .core-news-picture b { background: linear-gradient(120deg, #4943ff, #2455b4); }
+.core-studio .ranked-news-item:nth-child(3) .core-news-picture b { background: linear-gradient(120deg, #ed6e9b, #983677); }

@@ -140,6 +140,36 @@ def test_generated_version_metadata_retains_source_and_disabled_state(tmp_path):
     assert (root / 'app/product/info.txt').read_bytes() == b'synthetic'
 
 
+def test_caption_bundle_requires_the_cli_detectors_models_and_notices(tmp_path, monkeypatch):
+    names = set(bundle.CAPTION_HASHES)
+    assert {'whisper-cli.exe', 'vad-speech-segments.exe', 'whisper.dll', 'ggml-base-q5_1.bin',
+            'ggml-silero-v5.1.2.bin', 'whisper-model-LICENSE.txt', 'silero-LICENSE.txt'} <= names
+    folder = tmp_path / 'caption-alignment'
+    folder.mkdir()
+    digests = {}
+    for name in names:
+        data = ('test-fixture:' + name).encode()
+        (folder / name).write_bytes(data)
+        digests[name] = hashlib.sha256(data).hexdigest()
+    monkeypatch.setattr(bundle, 'CAPTION_HASHES', digests)
+    bundle.verify_caption_tools(tmp_path)
+    media = b'verified test media'
+    (tmp_path / 'ffmpeg.exe').write_bytes(media)
+    monkeypatch.setattr(bundle, 'MEDIA_HASHES', {'ffmpeg.exe': hashlib.sha256(media).hexdigest()})
+    program = tmp_path / 'package'
+    program.mkdir()
+    bundle.stage_media_tools(program, tmp_path)
+    bundle.verify_caption_tools(program / 'tools')
+    assert (program / 'tools/ffmpeg.exe').read_bytes() == media
+    model = folder / 'ggml-base-q5_1.bin'
+    model.write_bytes(b'different model')
+    with pytest.raises(Blocked, match='caption-material.*ggml-base-q5_1'):
+        bundle.verify_caption_tools(tmp_path)
+    model.unlink()
+    with pytest.raises(Blocked, match='caption-material.*ggml-base-q5_1'):
+        bundle.verify_caption_tools(tmp_path)
+
+
 def test_only_sample_catalog_python_source_is_allowed():
     assert payload_name('app/product/newsflow/samples/catalog.py').endswith('catalog.py')
     for name in ('app/product/newsflow/assets/samples/manifest.json',

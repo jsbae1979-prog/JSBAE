@@ -72,6 +72,57 @@ def _set_status(sessions, run_id, status, message):
         row.revision += 1
 
 
+def restart_scene_checkpoint(session, row, directory):
+    """Inspect a single authorized run under the scheduler lock, before dispatch."""
+    import json
+    import re
+    from newsflow.db.models import AppSetting
+    from newsflow.trend.continuity_frame import _digest
+    from .content_workflow import stages_for
+
+    flow = (row.options or {}).get('content_workflow') or {}
+    stage = flow.get('stage')
+    if (flow.get('mode') != 'trend_shorts' or not flow.get('image_first_enabled')
+            or flow.get('state') != 'ready' or type(stage) is not int
+            or not 0 <= stage < len(stages_for(flow)) or stages_for(flow)[stage] != 'wait_video'):
+        return None
+    artifacts = flow['artifacts']
+    plan = artifacts.get('narration_audio') or artifacts['scene_directions']
+    if (artifacts['video']['image_first_run_id'] != row.id or not re.fullmatch('[a-f0-9]{32}', row.id)):
+        raise ValueError
+    ledger = json.loads(session.get(AppSetting, 'trend.videos:' + row.id).value)
+    images = json.loads(session.get(AppSetting, 'trend.keyframes:' + row.id).value)
+    scenes = ledger['scenes']
+    if (not 2 <= len(scenes) <= 8 or len(images['scenes']) != len(scenes)
+            or not ledger['plan_hash'] == plan['plan_hash'] == images['plan_hash']):
+        raise ValueError
+    folder = directory / row.id
+    for parent in (directory, folder):
+        if parent.is_symlink() or parent.is_junction():
+            raise ValueError
+    done = 0
+    for i, scene in enumerate(scenes):
+        if scene['position'] != i or images['scenes'][i]['position'] != i:
+            raise ValueError
+        if scene['state'] != 'downloaded':
+            if i > done and scene['state'] != 'pending':
+                raise ValueError
+            continue
+        path = folder / f'trend-{row.id}-scene-{i:03}.mp4'
+        if (i != done or scene.get('filename') != path.name or path.is_symlink() or path.is_junction()
+                or not path.is_file() or not 0 < path.stat().st_size <= 200_000_000 or _digest(path) != scene['sha256']):
+            raise ValueError
+        done += 1
+    if done < len(scenes):
+        scene = scenes[done]
+        if scene['state'] == 'submitted':
+            if not accepted_scene(session, row, flow):
+                raise ValueError
+        elif scene['state'] not in {'pending', 'quoted'}:
+            raise ValueError
+    return {'restored': done, 'total': len(scenes), 'plan_hash': ledger['plan_hash']}
+
+
 def run_content(sessions, run_id, adapter):
     """Run prepared stages once. Unknown or interrupted submissions never replay."""
     flow = ContentWorkflow(sessions, adapter)
@@ -98,7 +149,11 @@ def run_content(sessions, run_id, adapter):
     while True:
         try:
             status = flow.advance(run_id)
-        except WorkflowError:
+        except WorkflowError as exc:
+            from newsflow.trend.scene_inspection import InspectionRequired
+            if isinstance(exc, InspectionRequired):
+                _set_status(sessions, run_id, 'interrupted', '장면 검수 · '+str(exc))
+                return 'interrupted'
             if flow._read(run_id).get('state') != 'ready':
                 _set_status(sessions, run_id, 'interrupted', '요청 결과를 확인해 주세요. 자동 재요청하지 않습니다.')
                 return 'interrupted'
@@ -116,6 +171,10 @@ def run_content(sessions, run_id, adapter):
         if status == 'waiting_author':
             _set_status(sessions, run_id, 'running', f"{_stage(flow._read(run_id))} 전송 대기 · 기존 API 요청 상태를 확인한 뒤 자동으로 이어갑니다.")
             return 'waiting'
+        if status == 'author_receipt_unresolved':
+            _set_status(sessions, run_id, 'interrupted', f"{_stage(flow._read(run_id))} 전송 전 중단 · "
+                        "AI 사용 내역에서 결과 미확정 요청을 확인하세요. 완료된 제작 단계는 저장했습니다.")
+            return 'interrupted'
         if status == 'authoring_not_sent':
             saved = flow._read(run_id)
             reason = saved.get('failure', {}).get('failure_reason')

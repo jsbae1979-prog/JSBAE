@@ -80,7 +80,13 @@ def test_reference_edits_wire_and_response_without_network():
 
 @pytest.mark.parametrize('reference',[b'',b'bad','https://example.com/private.png',b'x'*(20*1024*1024+1)],ids=['empty','invalid','url','oversize'])
 def test_invalid_reference_never_sent(reference):
-    with pytest.raises(ImageGenerationError) as error:multipart_edit({'prompt':'fixture'},reference)
+    with pytest.raises(ImageGenerationError) as error:
+        multipart_edit({'prompt':'fixture','model':DEFAULTS['image']['model']},reference)
+    assert error.value.uncertain is False
+
+def test_missing_edit_model_is_rejected_before_sending_a_valid_reference():
+    with pytest.raises(ImageGenerationError) as error:
+        multipart_edit({'prompt':'fixture'},png())
     assert error.value.uncertain is False
 
 def test_reference_draft_flow_no_replay(app):

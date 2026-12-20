@@ -237,6 +237,9 @@ function choices(
   if (f.name === "quality") return Object.entries(c.qualities ?? {});
   if (f.name === "duration")
     return [
+      ...(["curation_generate", "video_ai_create_plan"].includes(action.id)
+        ? [15, 20, 25, 35].map((seconds): [string, string] => [String(seconds), seconds + "초"])
+        : []),
       ["30", "30초"],
       ["45", "45초"],
       ["60", "60초"],
@@ -903,7 +906,7 @@ export function CommandDialog({
                   </div> : compactConsent && analysisReady && <label className="check-field approval">
                     <input type="checkbox" checked={ack} onChange={event => setAck(event.target.checked)}
                       aria-label={compactImage ? "이미지 생성 승인" : categoryRSS ? "공개 분야 RSS 수집 승인" : newsScript ? "선택 기사 유료 대본 생성 승인" : serpapiCollect ? "SerpApi 수집 사용량 승인" : collectionAnalysis ? "현재 수집 회차의 유료 분석 승인" : quotePrepare ? "참조 이미지 전송·스토리 검토 확인" : "표시된 견적과 검토한 내용으로 영상 생성 승인"}/>
-                    {compactImage ? "내용·출처를 확인했으며, 설정된 작업 예산 내 이미지 생성에 동의합니다." : categoryRSS ? "선택한 분야의 공개 RSS 수집과 출처 표시에 동의합니다." : newsScript ? "선택한 기사로 유료 대본 생성을 진행합니다." : serpapiCollect ? "표시된 검색 횟수와 외부 수집에 동의합니다." : collectionAnalysis ? "표시된 수집 기사와 모델의 유료 분석에 동의합니다." : quotePrepare ? "참조 이미지 전송과 검토한 스토리의 견적 조회에 동의합니다."
+                    {compactImage ? "내용·출처를 확인했으며, 설정된 작업 예산 내 이미지 생성에 동의합니다." : categoryRSS ? "선택한 분야의 공개 RSS 수집과 출처 표시에 동의합니다." : newsScript ? "선택 기사 원문을 읽고 AI로 대본 작성과 원문 검사를 진행합니다(각 1회 유료). 원문이 없으면 중단합니다." : serpapiCollect ? "표시된 검색 횟수와 외부 수집에 동의합니다." : collectionAnalysis ? "표시된 수집 기사와 모델의 유료 분석에 동의합니다." : quotePrepare ? "참조 이미지 전송과 검토한 스토리의 견적 조회에 동의합니다."
                       : `검토한 이미지·스토리와 위 견적으로 영상 생성을 승인합니다. 실패하면 자동 재요청하지 않습니다.`}
                   </label>}
                 </section>

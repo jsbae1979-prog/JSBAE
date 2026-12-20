@@ -185,7 +185,7 @@ def image_prompt(work, cast, scene, *, version=None):
     if len(text)>12000: raise ValueError('공통 설정과 장면 설명을 줄여 주세요.')
     return text
 
-def motion_rows(work, cast, scenes, settings, policy=None):
+def motion_rows(work, cast, scenes, settings, policy=None, *, reactions=False):
     from .kling import validate_video_prompt
     rows=[]
     connected = policy in CONNECTED_POLICIES
@@ -212,9 +212,13 @@ def motion_rows(work, cast, scenes, settings, policy=None):
         prompt=(f"{work['style']}. {people}. {image_start} "
                 f"{context}{scene['motion']} Camera: {scene['motion_camera']}. Continuity: {scene['continuity']}. "
                 'Preserve identity, clothes, prop locations and geography; no teleporting. No text on screen. ')
-        prompt += (f"Ambient sound effects only: {scene['sound'] or 'environmental ambience'}. "
-                   if settings['sound']=='on' else 'Silent video. ')
-        prompt += 'No dialogue, no voices, no music.'
+        if settings['sound']=='on' and reactions:
+            from .reaction_audio import REACTION_CUE
+            prompt += f"Ambient effects: {scene['sound'] or 'environmental ambience'}. No dialogue, narration or music. {REACTION_CUE}"
+        else:
+            prompt += (f"Ambient sound effects only: {scene['sound'] or 'environmental ambience'}. "
+                       if settings['sound']=='on' else 'Silent video. ')
+            prompt += 'No dialogue, no voices, no music.'
         validate_video_prompt(prompt)
         rows.append({'position':scene['no'],'seconds':scene['seconds'],'continuity':connection,'from':scene['no']-1 if connection=='continue' else None,'prompt':prompt})
     return rows

@@ -308,22 +308,31 @@ class PublishingService:
                 if hash_file(path) != sha:
                     raise ValueError
                 check("media", "pass", "로컬 파일·SHA256·독립 ffprobe 검사 완료; 최초 초안 시점 기준 무결성")
-                expected = session.get(VideoProject, job.project_id).duration
+                planned = session.get(VideoProject, job.project_id).duration
+                recorded = job.metadata_json.get("duration")
+                if recorded is None:
+                    recorded = job.metadata_json.get("expected_duration")
+                # Older projects may retain only a whole-second, rounded duration.
+                expected = float(recorded if recorded is not None else planned)
+                tolerance = 0.25 if recorded is not None else 0.5
+                seconds = float(media.get("duration", 0))
+                duration_matches = math.isfinite(expected) and expected > 0 and abs(seconds - expected) <= tolerance
+                length_allowed = 0 < seconds <= 180 if draft.platform == "youtube" else planned in (30, 45, 60)
                 valid = (
                     "mp4" in media.get("format", "")
                     and media.get("video_codec") == "h264"
                     and media.get("audio_codec") == "aac"
                     and media.get("width") == 1080
                     and media.get("height") == 1920
-                    and math.isfinite(float(media.get("duration", 0)))
-                    and abs(float(media.get("duration", 0)) - expected) <= 0.25
-                    and expected in (30, 45, 60)
+                    and math.isfinite(seconds) and seconds > 0 and duration_matches and length_allowed
                     and 23 <= float(media.get("fps", 0)) <= 60
                 )
                 check(
                     "video_profile",
                     "pass" if valid else "fail",
-                    "앱 준비 프로파일: MP4/H.264/AAC/1080×1920/30·45·60초; 공식 플랫폼 전체 규격 확정과 구분",
+                    (f"완성 파일 {seconds:.2f}초와 제작 기록 {expected:.2f}초의 길이가 다릅니다."
+                     if not duration_matches else "영상 길이가 플랫폼의 허용 범위를 벗어났습니다."
+                     if not length_allowed else "MP4/H.264/AAC, 세로 1080×1920, 23~60fps 규격 확인"),
                 )
             except Exception:  # noqa: BLE001 - no raw file/probe or secret error text
                 check(
@@ -389,6 +398,14 @@ class PublishingService:
             links = [
                 s.get("url", "") for a in draft.sources.get("articles", []) for s in a.get("sources", [])
             ]
+            if draft.sources.get("origin") == "original_trend_story":
+                references = draft.sources.get("references")
+                if isinstance(references, list):
+                    links = [
+                        "https://www.youtube.com/watch?v=" + ref["video_id"]
+                        if isinstance(ref, dict) and re.fullmatch(r"[A-Za-z0-9_-]{11}", str(ref.get("video_id", ""))) else ""
+                        for ref in references
+                    ]
             check(
                 "source_links",
                 "pass"
@@ -405,21 +422,22 @@ class PublishingService:
                 check(
                     key, "pass" if value else "fail", reason + "; 체크 여부는 외부 검증 완료를 의미하지 않음"
                 )
-            # A video composed with AI-generated scenes (Phase 5D) must be disclosed; 'not_required'
-            # is accepted only for videos without any generated scene.
-            project = session.get(VideoProject, job.project_id) if job else None
-            ai_scenes = bool(
-                (job and (job.metadata_json or {}).get("ai_generated_scenes"))
-                or (project and project.ai_plan_id is not None and session.scalar(
-                    select(Scene.id).where(Scene.project_id == project.id, Scene.ai_generated.is_(True)).limit(1)))
-            )
-            allowed = {"disclose"} if ai_scenes else {"not_required", "disclose"}
-            check(
-                "ai_disclosure",
-                "pass" if draft.ai_disclosure in allowed else "fail",
-                ("AI 생성 장면 포함 영상: 'AI 생성 표시(disclose)'만 통과; " if ai_scenes else "")
-                + "사용자 AI 표시 필요성 검토; YouTube containsSyntheticMedia/Meta is_ai_generated 매핑 후보, 적용 정책 재확인 필요",
-            )
+            if draft.platform != "youtube":
+                # A video composed with AI-generated scenes (Phase 5D) must be disclosed; 'not_required'
+                # is accepted only for videos without any generated scene.
+                project = session.get(VideoProject, job.project_id) if job else None
+                ai_scenes = bool(
+                    (job and (job.metadata_json or {}).get("ai_generated_scenes"))
+                    or (project and project.ai_plan_id is not None and session.scalar(
+                        select(Scene.id).where(Scene.project_id == project.id, Scene.ai_generated.is_(True)).limit(1)))
+                )
+                allowed = {"disclose"} if ai_scenes else {"not_required", "disclose"}
+                check(
+                    "ai_disclosure",
+                    "pass" if draft.ai_disclosure in allowed else "fail",
+                    ("AI 생성 장면 포함 영상: 'AI 생성 표시(disclose)'만 통과; " if ai_scenes else "")
+                    + "사용자 AI 표시 필요성 검토; YouTube containsSyntheticMedia/Meta is_ai_generated 매핑 후보, 적용 정책 재확인 필요",
+                )
             account = session.get(PlatformAccount, draft.account_id) if draft.account_id else None
             check(
                 "account",

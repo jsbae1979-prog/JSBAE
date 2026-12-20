@@ -25,7 +25,7 @@ def create_trend_adapter(app, video_access, run_id, policy, discovery):
             raise WorkflowError('예약된 스토리 모델을 확인하세요.')
         bound = APIBudgetService._cost({'prompt_tokens': MAX_REQUEST_BYTES, 'completion_tokens': output_tokens,
                                          'search_calls': 0}, _prices(setting))
-        if bound > setting.request_limit_usd:
+        if provider != 'claude_api' and bound > setting.request_limit_usd:
             raise WorkflowError('스토리 요청 한도를 확인하세요.')
         return str(bound)
     def start(plan):

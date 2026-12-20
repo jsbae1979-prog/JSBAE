@@ -48,7 +48,7 @@ class LivePublishingService:
 
     def execute(
         self, draft_id: int, revision: int, privacy: str = "private", made_for_kids: bool = False,
-        consent: bool = False, public_consent: bool = False,
+        consent: bool = False, public_consent: bool = False, approved_cover: str | None = None,
     ) -> int:
         if consent is not True or (privacy != "private" and public_consent is not True):
             raise PublishingError("선택한 채널·영상·공개 범위에 대한 업로드 동의가 필요합니다.")
@@ -86,6 +86,9 @@ class LivePublishingService:
                 "upload_approved": True, "public_approved": public_consent is True,
             }
             media_hash, account_id, render_job_id = current.media_sha256, current.account_id, current.render_job_id
+        from . import youtube_covers
+        thumbnail = (youtube_covers.selected(f"news:{render_job_id}", path, media_hash)
+                     if approved_cover is None else approved_cover)
         # Explicit upload consent is also consent for necessary expiry refresh/channel revalidation.
         # The connection service preserves failed/unknown credential operations without retrying them.
         bundle, channel_id = self.connections.access_for_upload(account_id, consent=True)
@@ -119,7 +122,7 @@ class LivePublishingService:
                     "job_id": identifier, "draft_revision": revision, "validation_id": validation_id,
                     "account_id": account_id, "channel_id": channel_id, "render_job_id": render_job_id,
                     "media_sha256": media_hash, "privacy": privacy, "made_for_kids": made_for_kids,
-                    "metadata": payload, "user_approved": True, "auto_retry": False,
+                    "metadata": payload, "user_approved": True, **({"thumbnail": thumbnail} if thumbnail else {}), "auto_retry": False,
                 }))
         except IntegrityError:
             with self.sessions() as session:
@@ -149,6 +152,9 @@ class LivePublishingService:
             status, message, error_code = "unknown", str(YouTubeUploadError("unknown")), "unknown"
         with self.sessions.begin() as session:
             job = session.get(PublishJob, identifier)
+            if thumbnail and status == "uploaded":
+                youtube_covers.enqueue(session, result.video_id, "render", identifier)
+                message = "YouTube 업로드 완료 · 표지 " + youtube_covers.MESSAGES["wait"]
             job.status, job.message, job.finished_at = status, message, utcnow()
             attempt = session.get(PublishAttempt, attempt_id)
             attempt.status, attempt.message = status, message

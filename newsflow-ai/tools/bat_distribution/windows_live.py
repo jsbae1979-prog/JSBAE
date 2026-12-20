@@ -638,6 +638,12 @@ def start(config, plan):
                 app.state.meta_local_bridge_factory = lambda: QuickTunnel(
                     config.program / 'tools/cloudflared.exe', local_bridge_sha)
                 request_boundary = MetaRequests(request_boundary, authenticated_app, enabled=meta_enabled)
+                from . import tiktok_studio
+                tiktok_studio.install(app, character_native_factory)
+                request_boundary = tiktok_studio.wrap(request_boundary, authenticated_app)
+                from . import image_video_delivery
+                image_video_delivery.install(app, youtube_connection)
+                request_boundary = image_video_delivery.wrap(request_boundary, authenticated_app)
                 from .registered_rss import install as install_registered_rss
                 registered_rss = install_registered_rss(app)
                 request_boundary = registered_rss.wrap(request_boundary, authenticated_app)
@@ -667,6 +673,10 @@ def start(config, plan):
                     request_boundary = feed_image_access.wrap(request_boundary, authenticated_app)
                 if studio_image_access is not None:
                     request_boundary = studio_image_access.wrap(request_boundary, authenticated_app)
+                    from .character_studio_access import Access as CharacterStudioAccess
+                    character_studio = CharacterStudioAccess(app,config.profile,character_native_factory,studio_image_access)
+                    character_studio.bind()
+                    request_boundary = character_studio.wrap(request_boundary,authenticated_app)
                 if precision_access is not None:
                     request_boundary = precision_access.wrap(request_boundary, authenticated_app)
                 if claude_connection_check is not None:

@@ -1,0 +1,14 @@
+{
+  "kling-video/v3.0/std/image-to-video": {
+    "type": "description",
+    "pricing_description": "Standard self-serve rates in USD per second of output video at 720p: audio off (sound=off): $0.0714; audio on (sound=on): $0.1071. Total price = selected rate × output duration in seconds. For explicit multi-shot requests, output duration is the sum of the shot durations. Applicable customer discounts are reflected in the pricing API."
+  },
+  "kling-video/o3/image-reference": {
+    "type": "description",
+    "pricing_description": "Standard self-serve rates in USD per second of output video:\n\n| Tier | Audio off | Audio on |\n| --- | --- | --- |\n| Standard (720p, mode=std) | $0.0683 | $0.0911 |\n| Pro (1080p, mode=pro) | $0.0860 | $0.1075 |\n\nSelect audio with sound=off or sound=on. Total price = selected rate × output duration in seconds. For explicit multi-shot requests, output duration is the sum of the shot durations. Applicable customer discounts are reflected in the pricing API."
+  },
+  "bytedance/seedance-2.0/reference-to-video": {
+    "type": "description",
+    "pricing_description": "Standard self-serve rates in USD per second of generated video.\n\n- Without video input: 480p: $0.0804; 720p: $0.1735; 1080p: $0.4293; 4K: $0.8907.\n- With video input: 480p: $0.0991; 720p: $0.2128; 1080p: $0.5183; 4K: $1.0669.\n\nTotal price = selected rate × output duration in seconds. Input video duration is not added to the billed duration. Image or audio references alone use the rate without video input."
+  }
+}

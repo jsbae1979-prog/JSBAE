@@ -16,6 +16,7 @@ def test_storage_config_once_no_upload_and_secret_inputs_cleared(app,browser,con
     with local_server(app) as origin:
         ctx=context(browser,origin);page=ctx.new_page()
         page.goto(origin+"/studio/settings?tab=accounts")
+        page.locator(".meta-account-advanced > summary").click()
         page.get_by_text("Instagram 이미지 자동 업로드 · 최초 연결",exact=True).click()
         page.get_by_label("저장소 API 주소(HTTPS)").fill("https://s3.example.com")
         page.get_by_label("지역",exact=True).fill("us-east-1")

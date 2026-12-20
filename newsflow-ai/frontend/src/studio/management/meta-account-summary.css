@@ -1,0 +1,42 @@
+.meta-account-summary .meta-account-row {
+  padding: 7px 0;
+  border-bottom: 1px solid #1e4058;
+}
+.meta-account-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+}
+.meta-account-line strong {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.meta-account-state {
+  font-size: 12px;
+}
+.meta-account-state[data-connected="true"] {
+  color: #66e0bd;
+}
+.meta-account-line button:first-of-type {
+  margin-inline-start: auto;
+}
+.meta-account-summary .meta-account-line button,
+.meta-account-summary .meta-account-add {
+  width: auto;
+  min-height: 28px;
+  padding: 3px 10px;
+}
+.meta-account-summary .meta-account-add {
+  align-self: flex-start;
+  justify-self: start;
+}
+.meta-account-tools, .meta-account-advanced[open] {
+  margin-block-start: 8px;
+}
+.meta-account-tools button {
+  margin: 3px 5px 0 0;
+}
+.meta-account-advanced > summary {
+  cursor: pointer;
+}

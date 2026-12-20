@@ -3,6 +3,7 @@
 import json
 import re
 import ssl
+from http.client import HTTPSConnection
 from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
@@ -18,16 +19,33 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 class MetaGraph:
-    def __init__(self, version="v26.0", transport=None):
+    def __init__(self, version="v26.0", transport=None, *, timeout=120):
         if not re.fullmatch(r"v[1-9][0-9]\.0", version):
             raise MetaError("configuration")
         self.version, self.transport = version, transport or self._http
+        self.timeout = timeout
 
     def _http(self, method, url, headers, body):
+        # Preserve rupload's lower-case offset/file_size and send an explicit
+        # binary length. Never follow a redirect with the account credential.
+        prefix = f"https://rupload.facebook.com/ig-api-upload/{self.version}/"
+        if url.startswith(prefix):
+            container = url[len(prefix):]
+            if method != "POST" or not re.fullmatch(r"[1-9][0-9]{0,39}", container):
+                raise MetaError("invalid")
+            conn = HTTPSConnection("rupload.facebook.com", timeout=self.timeout, context=ssl.create_default_context())
+            try:
+                conn.request("POST", f"/ig-api-upload/{self.version}/{container}", body=body,
+                             headers={**headers, "Content-Length": str(len(body)),
+                                      "Connection": "close", "User-Agent": "NewsFlowAI"})
+                with conn.getresponse() as response:
+                    return response.status, response.read(262145)
+            finally:
+                conn.close()
         request = Request(url, headers=headers, data=body if method == "POST" else None, method=method)
         try:
             response = build_opener(NoRedirect(), HTTPSHandler(context=ssl.create_default_context())).open(
-                request, timeout=120
+                request, timeout=self.timeout
             )
         except HTTPError as error:
             response = error
@@ -39,6 +57,8 @@ class MetaGraph:
             method == "GET"
             and (
                 path in {"me/permissions", "me/accounts", "debug_token"}
+                or path == "ig_hashtag_search"
+                or re.fullmatch(r"[1-9][0-9]{0,39}/top_media", path)
                 or re.fullmatch(r"[1-9][0-9_]{0,80}", path)
             )
         ) or (

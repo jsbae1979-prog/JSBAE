@@ -90,7 +90,9 @@ class PrecisionService:
                 if old['request_id']==request_id:
                     if old['body_hash']!=identity: raise ValueError('이미 사용한 요청입니다.')
                     return old
+            from .reaction_audio import wants_quiet
             w={'id':uuid4().hex,'schema_version':1,'mode':'precision','state':'needs_story','revision':1,
+               'audible_reactions':not wants_quiet(common['topic']),
                'request_id':request_id,'body_hash':identity,'created_at':stamp(),'scenario':None,'scenes':[],
                'story_attempts':[],'events':[],'prompt_version':'scene-still-v5','continuity_policy':POLICY,
                'visual_reference_policy':visual.POLICY,'caption_pacing':'visual_reveal_v1',**payload}
@@ -106,7 +108,8 @@ class PrecisionService:
         model=CATALOG.model(check(w['video_settings'])['video_model'])
         value=validate_scenario(w['common'],w['cast'],value,model,w.get('continuity_policy'))
         # Freeze all prospective video prompts before any image can incur cost.
-        motion_rows(w['common'],w['cast'],value['scenes'],check(w['video_settings']),w.get('continuity_policy'))
+        motion_rows(w['common'],w['cast'],value['scenes'],check(w['video_settings']),w.get('continuity_policy'),
+                    reactions=w.get('audible_reactions',False))
         previous={s['plan']['no']:s for s in w['scenes']}
         rows=[]
         for plan in value['scenes']:
@@ -414,6 +417,7 @@ class PrecisionService:
                 request_id=request_id,revision_request_id=request_id,source_work_id=identifier,source_revision=revision,
                 created_at=stamp(),prompt_version='scene-still-v5',continuity_policy=POLICY,
                 visual_reference_policy=visual.POLICY,caption_pacing='visual_reveal_v1',
+                audible_reactions=source.get('audible_reactions',False),
                 scenario=deepcopy(source['scenario']),scenes=[],story_attempts=[],events=[])
             # Archive the old assets as references, never pretend they were generated for a changed plan.
             draft['reference_history']=deepcopy(source['scenes'])

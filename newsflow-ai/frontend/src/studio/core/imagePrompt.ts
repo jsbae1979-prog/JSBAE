@@ -39,6 +39,7 @@ export function imageDescription(value: string) {
   };
   return {
     title: shorten(subject, 64) || "AI 생성 이미지",
+    style,
     description: intent ? `${shorten(intent, 130)}${style ? ` · ${style}` : ""}` : "",
     request,
   };

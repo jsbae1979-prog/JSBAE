@@ -67,7 +67,7 @@ def review(
             raise HTTPException(422, f"{'YouTube' if platform == 'youtube' else 'Instagram'} 계정 연결을 확인하세요. MP4 저장은 계속 사용할 수 있습니다.")
         accounts[platform] = identifier
     try:
-        request.app.state.unified_publishing.save_review(
+        cohort_id = request.app.state.unified_publishing.save_review(
             render_job_id, accounts, title=title, description=description, hashtags=hashtags,
             content_reviewed=content_reviewed, copyright_confirmed=copyright_confirmed,
             sources_confirmed=sources_confirmed, ai_disclosure=ai_disclosure,
@@ -75,6 +75,11 @@ def review(
         )
     except PublishingError as error:
         raise HTTPException(422, str(error)) from None
+    if request.headers.get("accept") == "application/json":
+        cohort = request.app.state.unified_publishing.get(cohort_id)
+        reasons = [check["reason"] for check in cohort["checks"]]
+        return {"id": cohort_id, "can_execute": cohort["can_execute"], "approval_token": cohort["approval_token"],
+                "message": " ".join(reasons) or cohort["targets"][0]["message"]}
     return go(f"/?video={render_job_id}&publish_platform=unified#publish-workspace")
 
 
@@ -104,6 +109,9 @@ def execute(
         raise HTTPException(422, str(error)) from None
     except Exception:  # noqa: BLE001 - platform outcomes remain in their durable journals.
         raise HTTPException(422, "게시 결과를 확인하지 못했습니다. 기록을 보존하며 자동 재시도하지 않습니다.") from None
+    if request.headers.get("accept") == "application/json":
+        target = result["targets"][0]
+        return {"status": target["status"], "message": target["message"], "url": target.get("url")}
     return go(f"/?video={result['render_job_id']}&publish_platform=unified#publish-workspace")
 
 

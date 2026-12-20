@@ -40,7 +40,8 @@ def open_story(browser, origin, saved):
         json={'ready': True, 'review': {'token': '', 'count': 0, 'held_usd': '0'}}))
     page = context.new_page(); posts = []
     page.on('request', lambda r: posts.append(r.url) if r.method == 'POST' else None)
-    page.goto(origin + '/studio/characters')
+    # An explicit job_id opens the older character form. No project is selected.
+    page.goto(origin + '/studio/characters?job_id=')
     page.get_by_role('button', name='내 캐릭터', exact=True).click()
     page.get_by_label('저장된 캐릭터', exact=True).select_option('profile:' + saved['id'])
     page.get_by_label('스토리 주제', exact=True).fill('정원의 느긋한 아침')

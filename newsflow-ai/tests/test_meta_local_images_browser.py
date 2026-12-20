@@ -26,6 +26,8 @@ def test_local_image_settings_truthful_and_no_network(app, browser, connected, t
         page = ctx.new_page()
         page.goto(origin + "/studio/settings?tab=accounts")
         card = page.get_by_role("region", name="PC 이미지 전달", exact=True)
+        expect(card).not_to_be_visible()
+        page.locator(".meta-account-advanced > summary").click()
         expect(card).to_be_visible()
         expect(page.get_by_label("이미지 전달 포트", exact=True)).not_to_be_visible()
         button = page.get_by_role("button", name="PC 이미지 전달 사용하기", exact=True)

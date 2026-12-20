@@ -56,7 +56,7 @@ export function useStudio(module: string) {
         return r.json();
       };
       const [v, c] = await Promise.all([
-        fetchJson(`/api/studio/modules/${module}`),
+        fetchJson(module === "library" ? "/api/studio/modules/library?section=items" : `/api/studio/modules/${module}`),
         ["shorts", "news"].includes(module)
           ? fetchJson("/api/studio/production-context")
           : Promise.resolve({ schemaVersion: 1, top3: [], selection: null }),
@@ -82,7 +82,12 @@ export function useStudio(module: string) {
   }, [module]);
   useEffect(() => {
     void load();
+    const channel = module === "library" && typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("newsflow-library") : null;
+    if (channel) channel.onmessage = event => {
+      if (event.data?.type === "character-project-deleted") void load();
+    };
     return () => {
+      channel?.close();
       ++version.current;
     };
   }, [load]);

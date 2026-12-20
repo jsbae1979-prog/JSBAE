@@ -32,7 +32,7 @@ def start_frame(plan, position, *, studio, image_receipt=None, previous_clip=Non
             or scenes[position].get('position') != position):
         raise ValueError('장면 순서를 확인하세요.')
     scene = scenes[position]
-    if scene.get('connection') == 'cut':
+    if scene.get('connection') == 'cut' or (image_receipt or {}).get('repair_prompt'):
         if previous_clip is not None or not isinstance(image_receipt, dict):
             raise ValueError('새 장면의 이미지 기록을 확인하세요.')
         path, digest = _image(studio, image_receipt)

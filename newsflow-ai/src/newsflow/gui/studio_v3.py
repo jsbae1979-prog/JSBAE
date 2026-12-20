@@ -19,6 +19,8 @@ from newsflow.db.models import (
     VideoProject,
     WorkspaceRemoval,
 )
+from newsflow.studio.project_publications import visible_projects
+from newsflow.studio.video_covers import card
 from newsflow.publishing.service import PublishingError, PublishingService
 
 router = APIRouter()
@@ -46,12 +48,42 @@ def _project(identifier, title, kind, status, at, href, *, thumb=None, media=Non
     }
 
 
+@router.get("/api/studio/publications/{receipt_id}/thumbnail")
+def published_export_thumbnail(request: Request, receipt_id: str):
+    import re
+    from base64 import b64decode
+    from fastapi.responses import Response
+    from newsflow.db.models import AppSetting
+    from newsflow.meta.models import MetaPublication
+    from newsflow.meta.export_preview import preview_key
+    from newsflow.meta.vault import local_owner
+    if not re.fullmatch(r'[a-f0-9]{32}', receipt_id):
+        raise HTTPException(404)
+    with request.app.state.sessions() as db:
+        row = db.get(MetaPublication, receipt_id)
+        if (not row or row.owner != local_owner() or row.state != 'published'
+                or row.media_kind != 'video' or not row.content_id.startswith('export:')):
+            raise HTTPException(404)
+        poster = db.get(AppSetting, preview_key(row.owner, row.media_sha256))
+        if not poster:
+            raise HTTPException(404)
+        image = b64decode(poster.value, validate=True)
+    return Response(image, media_type='image/png', headers={'Cache-Control': 'private, max-age=300'})
+
+
+@router.get("/api/studio/active-production-ids")
+def active_production_ids(request: Request):
+    from newsflow.studio.activity import active_run_ids
+    with request.app.state.sessions() as db:
+        return active_run_ids(db)
+
+
 @router.get("/api/studio/workspace")
 def workspace(request: Request):
-    return workspace_view(request, include_feed_images=True)
+    return workspace_view(request, include_feed_images=True, include_exports=True)
 
 
-def workspace_view(request: Request, *, include_library_hidden=False, project_ids=None, include_feed_images=False):
+def workspace_view(request: Request, *, include_library_hidden=False, project_ids=None, include_feed_images=False, include_exports=False, projects_only=False):
     """Active workspace by default; retained sources only for internal history projections."""
     import os
 
@@ -87,14 +119,14 @@ def workspace_view(request: Request, *, include_library_hidden=False, project_id
                     path = None
                 if path is not None:
                     media = f"/video/jobs/{job.id}/file"
-                    thumb = f"/video/jobs/{job.id}/thumbnail"
+                    thumb = card(job, path, f"/video/jobs/{job.id}/thumbnail")
                 else:
                     status = "missing"
             projects.append(
                 _project(
                     f"news:{job.id}",
                     project.title,
-                    "news",
+                    "trend" if (draft.sources or {}).get("origin") == "original_trend_story" else "news",
                     status,
                     job.finished_at or job.created_at,
                     f"/video?job_id={job.id}",
@@ -160,25 +192,30 @@ def workspace_view(request: Request, *, include_library_hidden=False, project_id
                     media=media,
                 )
             )
-        schedules = [
-            {"title": x.name, "at": _iso(x.next_run_at), "href": "/schedules"}
-            for x in session.scalars(
-                select(ProductionSchedule)
-                .where(ProductionSchedule.status == "active", ProductionSchedule.next_run_at >= now)
-                .order_by(ProductionSchedule.next_run_at)
-                .limit(5)
-            )
-        ]
-        schedules += [
-            {"title": "게시 예약 #" + str(x.id), "at": _iso(x.due_at), "href": "/publishing/calendar"}
-            for x in session.scalars(
-                select(PublishSchedule)
-                .where(PublishSchedule.status == "active", PublishSchedule.due_at >= now)
-                .order_by(PublishSchedule.due_at)
-                .limit(5)
-            )
-        ]
-        publish_count = session.scalar(select(func.count(PublishDraft.id))) or 0
+        from newsflow.studio.read_models import publication_records
+        published = publication_records(session)
+        if not projects_only:
+            schedules = [
+                {"title": x.name, "at": _iso(x.next_run_at), "href": "/schedules"}
+                for x in session.scalars(
+                    select(ProductionSchedule)
+                    .where(ProductionSchedule.status == "active", ProductionSchedule.next_run_at >= now)
+                    .order_by(ProductionSchedule.next_run_at)
+                    .limit(5)
+                )
+            ]
+            schedules += [
+                {"title": "게시 예약 #" + str(x.id), "at": _iso(x.due_at), "href": "/publishing/calendar"}
+                for x in session.scalars(
+                    select(PublishSchedule)
+                    .where(PublishSchedule.status == "active", PublishSchedule.due_at >= now)
+                    .order_by(PublishSchedule.due_at)
+                    .limit(5)
+                )
+            ]
+            from newsflow.studio.activity import active_productions
+            workflows = active_productions(session)
+            publish_count = session.scalar(select(func.count(PublishDraft.id))) or 0
     if include_feed_images and getattr(state, 'top_three_feeds', None) is not None:
         from newsflow.studio.feed_library import images as feed_images
         for image in feed_images(state.top_three_feeds):
@@ -186,7 +223,36 @@ def workspace_view(request: Request, *, include_library_hidden=False, project_id
                 image['updatedAt'], image['href'], thumb=image['thumbnailUrl'], media=image['mediaUrl'])
             entry['sourceLabel'] = image['sourceLabel']
             projects.append(entry)
+    image_titles = {int(p["id"].split(":")[1]): p["title"] for p in projects if p["id"].startswith("image:")}
     for job in state.character.listing():
+        source_id = job.get('image_draft_id')
+        if source_id is not None:
+            if type(source_id) is not int or not job.get('direct_video'):
+                continue
+            identifier = job['id']
+            clips = job.get('scenes', [])
+            if job['state'] == 'completed':
+                url = f'/character/{identifier}/file'
+                name = 'final.mp4'
+            elif len(clips) == 1 and clips[0]['state'] == 'downloaded' and job['state'] == 'clips_review':
+                pos = clips[0]['position']
+                url = f'/character/{identifier}/clips/{pos}'
+                name = clips[0].get('file', '')
+            else:
+                continue
+            from pathlib import Path
+            if not name or Path(name).name != name:
+                continue
+            path = state.character.folder(identifier) / name
+            if path.is_symlink() or not path.is_file():
+                continue
+            item = _project('character:'+identifier, image_titles.get(source_id) or job['topic'],
+                'image_video', 'completed', job['created_at'],
+                f'/studio/images?draft_id={source_id}&motion={identifier}',
+                thumb=card(job, path, f'/api/studio/characters/{identifier}/reference'), media=url)
+            item['sourceLabel'] = '이미지로 만든 영상'
+            projects.append(item)
+            continue
         status = job["state"]
         url = None
         if status == "completed":
@@ -210,9 +276,14 @@ def workspace_view(request: Request, *, include_library_hidden=False, project_id
                 status,
                 job.get("created_at"),
                 "/character?job_id=" + job["id"],
+                thumb=card(job, path) if url else None,
                 media=url,
             )
         )
+    if include_feed_images and getattr(state, "character_studio", None) is not None:
+        from newsflow.studio.character_library import completed_movies
+        hidden = {k.removeprefix("library:") for k in removed if k.startswith("library:")}
+        projects.extend(completed_movies(state.character_studio, getattr(state, "image_studio", None), hidden))
     if not include_library_hidden:
         projects = [item for item in projects if "library:" + item["id"] not in removed]
     if project_ids is not None:
@@ -224,11 +295,16 @@ def workspace_view(request: Request, *, include_library_hidden=False, project_id
         for i, item in enumerate(projects):
             item["thumbnailUrl"] = "/studio/assets/design-art-" + str([2, 0, 3, 10][i % 4]) + ".webp"
             item["sourceLabel"] = "개발용 합성 프로젝트의 설계 일러스트"
+    if projects_only:
+        return {"projects": visible_projects(projects, published, removed, include_exports)[:100]}
     completed = sum(p["technicalStatus"] in COMPLETE for p in projects)
-    running = sum(p["technicalStatus"] in ACTIVE for p in projects)
+    children = {p['child'] for p in workflows if p['child']}
+    entries = [p for p in projects if p['id'] not in children] + workflows
+    running_items = [p for p in entries if p['technicalStatus'] in ACTIVE]
+    running = len(running_items)
     kst = now + timedelta(hours=9)
     today = []
-    for p in projects:
+    for p in entries:
         try:
             at = datetime.fromisoformat(p["updatedAt"])
             at = at.replace(tzinfo=UTC) if at.tzinfo is None else at
@@ -285,7 +361,9 @@ def workspace_view(request: Request, *, include_library_hidden=False, project_id
         "schemaVersion": 1,
         "capabilities": {"legacyAvailable": True, "workspaceReadOnly": True},
         "dataOrigin": "development-fixtures" if synthetic else "local-workspace",
-        "projects": projects[:100],
+        "projects": visible_projects(projects, published, removed, include_exports)[:100],
+        "activeProductions": sorted(p["id"].partition(":")[2] for p in workflows),
+        "runningItems": [{k:p[k] for k in ("id","title","href","kind")} for p in running_items],
         "stats": {
             "running": running,
             "ready": completed,
@@ -315,6 +393,8 @@ def mount_studio(app):
 
     app.include_router(router)
     app.include_router(module_router)
+    from .video_cover_routes import router as covers_router
+    app.include_router(covers_router)
     from newsflow.studio.resources import studio_dist_root
 
     dist = studio_dist_root()

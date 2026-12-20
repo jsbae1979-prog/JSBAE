@@ -6,6 +6,7 @@ from newsflow.db.models import AIVideoPlan, AIVideoScene, RenderJob
 from newsflow.video.ai.production import read_contract
 from sqlalchemy import select
 from .content_workflow import WorkflowError, amount
+from newsflow.shortform import allowed_duration
 from .video_drafts import create_news_video_drafts
 
 
@@ -19,7 +20,7 @@ class NewsVideoStages:
     def prepare(self, context):
         script = context.get('artifacts', {}).get('script') or {}
         draft, duration = script.get('draft_id'), script.get('duration')
-        if type(draft) is not int or draft < 1 or type(duration) is not int or not 15 <= duration <= 35:
+        if type(draft) is not int or draft < 1 or not allowed_duration(duration, True):
             raise WorkflowError('대본과 영상 길이를 확인하세요.')
         plan_id = self.video.create_plan(draft, duration, mode='full', model_path=self.model_path,
                                          external_tts_consent=self.voice == 'elevenlabs')

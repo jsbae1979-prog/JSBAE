@@ -1,0 +1,10 @@
+{% extends 'base.html' %}{% block title %}원본 분석으로 대본 다시 만들기{% endblock %}
+{% block content %}
+<section class="easy-page"><h1>원본 분석으로 대본 다시 만들기</h1><p>{{ reference }}</p>
+<form method="post" action="/schedules/runs/{{ run_id }}/retry" class="creation-form">
+{{ csrf_field() }}<input type="hidden" name="revision" value="{{ revision }}">
+<label>이번 이야기<textarea name="premise" required minlength="3" maxlength="250"></textarea></label>
+<label>유지할 등장인물·동물 종류 (쉼표로 구분)<input name="cast_terms" required maxlength="185"></label>
+<label><input type="checkbox" name="consent" value="true" required> 앞선 작업 비용을 포함해 총 US$ {{ limit }} 안에서 이어서 제작합니다.</label>
+<button type="submit">이 주제로 제작 재개</button></form></section>
+{% endblock %}

@@ -94,6 +94,16 @@ def upload_url(value: object, host: str) -> str:
     return value
 
 
+TIKTOK_UPLOAD_HOSTS = {"open-upload.tiktokapis.com", "upload.us.tiktokapis.com"}
+
+
+def tiktok_upload_url(value):
+    host = urlsplit(value).hostname if isinstance(value,str) else None
+    if host not in TIKTOK_UPLOAD_HOSTS:
+        raise PublishingError("TikTok 업로드 주소를 확인할 수 없습니다.")
+    return upload_url(value,host)
+
+
 class TikTokPublisher:
     platform = "tiktok"
     base = "https://open.tiktokapis.com/v2/post/publish"
@@ -116,24 +126,33 @@ class TikTokPublisher:
     @staticmethod
     def _ok(data: dict) -> None:
         if not isinstance(data, dict) or data.get("error", {}).get("code") != "ok":
-            raise PublishingError("TikTok 요청을 확인하지 못했습니다. 자동 재전송하지 않습니다.")
+            code = data.get("error", {}).get("code") if isinstance(data,dict) else None
+            raise PublishingError({
+                "unaudited_client_can_only_post_to_private_accounts":"TikTok 앱 심사 전에는 비공개 계정의 나만 보기 게시만 가능합니다.",
+                "scope_not_authorized":"TikTok의 video.publish 권한으로 다시 연결하세요.",
+                "access_token_invalid":"TikTok 계정을 다시 연결하세요.",
+                "privacy_level_option_mismatch":"TikTok 공개 범위가 변경되었습니다. 계정 상태를 다시 확인하세요.",
+                "rate_limit_exceeded":"TikTok 요청 한도에 도달했습니다. 잠시 후 다시 확인하세요.",
+                "spam_risk_too_many_posts":"TikTok 계정의 게시 한도에 도달했습니다.",
+            }.get(code, "TikTok 요청이 거절됐습니다. 계정 상태와 게시 조건을 확인하세요."))
 
     def initialize(
-        self, *, account: str, caption: str, size: int, duration: int, options: dict, ai_generated: bool
+        self, *, account: str, caption: str, size: int, duration: int, options: dict, ai_generated: bool, creator_info: dict | None = None
     ) -> UploadSession:
-        creator = self.creator()
+        creator = self.creator() if creator_info is None else creator_info
         if (
             options.get("privacy") not in creator["privacy_level_options"]
             or options.get("music_consent") is not True
             or duration > creator["max_video_post_duration_sec"]
             or len(caption.encode("utf-16-le")) // 2 > 2200
-            or not 0 < size <= 64 * 1024 * 1024
+            or not 0 < size <= 100 * 1024 * 1024
         ):
-            raise PublishingError("TikTok 공개 범위·음악 동의·길이·64MB 전송 프로파일을 확인하세요.")
+            raise PublishingError("TikTok 공개 범위·음악 동의·길이·100MB 전송 프로파일을 확인하세요.")
         if options.get("branded") and (
             options["privacy"] == "SELF_ONLY" or options.get("brand_consent") is not True
         ):
             raise PublishingError("유료 파트너십의 공개 범위와 정책 동의를 확인하세요.")
+        chunk = size if size <= 64 * 1024**2 else 16 * 1024**2
         post = {
             "title": caption,
             "privacy_level": options["privacy"],
@@ -154,29 +173,30 @@ class TikTokPublisher:
                 "source_info": {
                     "source": "FILE_UPLOAD",
                     "video_size": size,
-                    "chunk_size": size,
-                    "total_chunk_count": 1,
+                    "chunk_size": chunk,
+                    "total_chunk_count": size // chunk,
                 },
             },
         )
         self._ok(result)
         data = result.get("data", {})
-        return UploadSession(
-            identifier(data.get("publish_id")),
-            upload_url(data.get("upload_url"), "open-upload.tiktokapis.com"),
-        )
+        try:
+            return UploadSession(identifier(data.get("publish_id")), tiktok_upload_url(data.get("upload_url")))
+        except (PublishingError, AttributeError, ValueError):
+            from .official_transport import TransportOutcomeUnknown
+            raise TransportOutcomeUnknown("TikTok 접수 식별자를 확인하지 못했습니다.") from None
+
 
     def upload(self, upload: UploadSession, stream: BinaryIO, size: int) -> None:
-        self.transport.request(
-            "PUT",
-            upload_url(upload.upload_url, "open-upload.tiktokapis.com"),
-            stream=stream,
-            headers={
-                "Content-Type": "video/mp4",
-                "Content-Length": str(size),
-                "Content-Range": f"bytes 0-{size - 1}/{size}",
-            },
-        )
+        chunk = size if size <= 64 * 1024**2 else 16 * 1024**2
+        count = size // chunk
+        for idx in range(count):
+            start = idx * chunk
+            end = size if idx == count-1 else start + chunk
+            self.transport.request("PUT", tiktok_upload_url(upload.upload_url), stream=stream,
+                headers={"Content-Type":"video/mp4", "Content-Length":str(end-start),
+                         "Content-Range":f"bytes {start}-{end-1}/{size}"})
+
 
     def check(self, reference: str) -> dict:
         result = self.transport.request(

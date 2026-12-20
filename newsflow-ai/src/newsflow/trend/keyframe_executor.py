@@ -18,21 +18,35 @@ class KeyframeExecutor:
         if authorized is not True or type(position) is not int:
             raise ValueError('장면 제작 설정을 확인하세요.')
         plan, selection = deepcopy(plan), deepcopy(selection)
-        self.journal.verify_plan(identifier, plan, selection)
+        journal = self.journal.verify_plan(identifier, plan, selection)
         rows = plan['scenes']
         if not 0 <= position < len(rows) or rows[position].get('position') != position:
             raise ValueError('장면 번호를 확인하세요.')
-        if rows[position].get('image_role') == 'previous_frame':
+        if rows[position].get('image_role') == 'previous_frame' and not journal['scenes'][position].get('repair_prompt'):
             raise ValueError('이어지는 장면은 앞 영상의 마지막 프레임이 필요합니다.')
-        claimed = self.journal.transition(identifier, position, expected='pending', state='claimed')
-        try:
-            draft = claimed.get('deferred_draft_id') or self.images.create_draft(
-                rows[position]['image_prompt'], selection, request_id=claimed['request_id'])
-            self.journal.transition(identifier, position, expected='claimed', state='prepared',
-                                    fields={'draft_id': draft})
-        except Exception:
-            self.journal.transition(identifier, position, expected='claimed', state='failed')
-            raise ValueError('장면 이미지 준비에 실패했습니다. 유료 요청은 보내지 않았습니다.') from None
+        claimed = journal['scenes'][position]
+        from .opening_layout import still_prompt
+        prompt = still_prompt(claimed,rows[position]['image_prompt'])
+        if claimed['state'] == 'pending':
+            claimed = self.journal.transition(identifier, position, expected='pending', state='claimed')
+        if claimed['state'] == 'claimed':
+            try:
+                draft = claimed.get('deferred_draft_id') or self.images.create_draft(
+                    prompt, selection, request_id=claimed['request_id'])
+                claimed = self.journal.transition(identifier, position, expected='claimed', state='prepared',
+                                                  fields={'draft_id': draft})
+            except Exception:
+                self.journal.transition(identifier, position, expected='claimed', state='failed')
+                raise ValueError('장면 이미지 준비에 실패했습니다. 유료 요청은 보내지 않았습니다.') from None
+        if claimed['state'] in {'requesting', 'unknown'}:
+            saved_result = getattr(self.images, 'saved_result', None)
+            if not callable(saved_result):
+                raise ValueError('장면 이미지 요청 결과를 확인하세요.')
+            receipt = saved_result(claimed['draft_id'], prompt, selection)
+            return self.journal.transition(identifier, position, expected=claimed['state'], state='success', fields=receipt)
+        if claimed['state'] != 'prepared':
+            raise ValueError('장면 이미지 요청 기록을 확인하세요.')
+        draft = claimed['draft_id']
         self.journal.transition(identifier, position, expected='prepared', state='requesting')
         try:
             result = self.images.execute(draft, request_id=claimed['request_id'])

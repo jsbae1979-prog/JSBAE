@@ -98,6 +98,56 @@ def test_new_active_request_rechecked_after_ready_preview(sessions):
     with pytest.raises(APISettingsError):reserve(b,claim(sessions))
 
 
+@pytest.mark.parametrize("kind,request_id,allowed", [
+    ("script", "episode:"+"a"*32+":script:1", True),
+    ("analysis", "a"*32+":s1-t2:qc", True),
+    ("analysis", "a"*32+":s3-t1:qc:visual2:"+"c"*64, True),
+    ("analysis", "a"*32+":s1-t2:qc:invalid", False),
+    ("analysis", "a"*32+":s1-t2:compress", False),
+    ("analysis", "b"*32+":s1-t2:qc", False),
+    ("script", "a"*32+":s1-t2:qc", False),
+])
+def test_posting_reuses_only_consumed_unchanged_studio_receipt(sessions,kind,request_id,allowed):
+    from types import SimpleNamespace
+    from newsflow.intelligence.api_settings import _unknown_fingerprint
+    b,old=history(sessions,acknowledged=False)
+    other="b"*32
+    with sessions.begin() as s:
+        row=s.get(APIRequestReservation,old.id)
+        row.test_only=False
+        row.kind=kind
+        row.request_id=request_id
+        s.flush()
+        fp=_unknown_fingerprint(row)
+        later=APIRequestReservation(**{c.name:getattr(row,c.name) for c in row.__table__.columns if c.name not in {"id","request_id","status","bounds"}})
+        later.id=uuid4().hex
+        later.request_id="episode:"+other+":script:1"
+        later.kind="script"
+        later.status="success"
+        later.bounds={"retained_prior_character_requests":[row.id]}
+        s.add(later)
+    project={"id":other,"prior_claude_grant":{"project":other,"model":MODEL,"receipts":{old.id:fp}}}
+    projects=SimpleNamespace(read=lambda _:project)
+    if not allowed:
+        assert not b.posting_copy_readiness("claude_api",Store(),posting_projects=projects)["ready"]
+        with pytest.raises(APISettingsError):
+            b.reserve_posting_copy(provider="claude_api",request_id=claim(sessions),kind="script",model=MODEL,
+                max_output_tokens=1800,key_store=Store(),posting_projects=projects)
+        return
+    before=snapshot(sessions)
+    assert b.posting_copy_readiness("claude_api",Store(),posting_projects=projects)["ready"]
+    assert snapshot(sessions)==before
+    reserve_id=claim(sessions)
+    fresh=b.reserve_posting_copy(provider="claude_api",request_id=reserve_id,kind="script",model=MODEL,
+            max_output_tokens=1800,key_store=Store(),posting_projects=projects)
+    b.finish(fresh.id,status="success")
+    assert not b.readiness("claude_api",Store(),capability="script")["ready"]
+    with sessions() as s:
+        assert _unknown_fingerprint(s.get(APIRequestReservation,old.id))==fp
+    project["prior_claude_grant"]["receipts"][old.id]="x"*64
+    assert not b.posting_copy_readiness("claude_api",Store(),posting_projects=projects)["ready"]
+
+
 @pytest.mark.parametrize('case',['absent','wrong_kind','wrong_provider','finished','wrong_model','wrong_project'])
 def test_scope_cannot_be_used_by_generic_requests(sessions,case):
     b,_=history(sessions)

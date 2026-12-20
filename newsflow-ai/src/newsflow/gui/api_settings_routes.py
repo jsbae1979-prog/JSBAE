@@ -21,10 +21,12 @@ router = APIRouter()
 
 @router.post("/api-settings/{provider}/acknowledge-unknown-analysis")
 def acknowledge_analysis(request: Request, provider: str, reservation_id: str = Form(""),
-                         fingerprint: str = Form(""), consent: bool = Form(False)):
+                         fingerprint: str = Form(""), consent: bool = Form(False), other_news_risk: bool = Form(False)):
     _store(request, provider)
     try:
-        acknowledge_unknown_analysis(request.app.state.sessions, provider, reservation_id=reservation_id,
+        from newsflow.intelligence.news_request_review import acknowledge
+        review = acknowledge if other_news_risk else acknowledge_unknown_analysis
+        review(request.app.state.sessions, provider, reservation_id=reservation_id,
                                      fingerprint=fingerprint, consent=consent)
     except APIPolicyError as exc:
         raise HTTPException(422, str(exc)) from None

@@ -134,6 +134,22 @@ def test_incomplete_or_invalid_final_check_cannot_be_applied(coverage, edits):
         select_reviewed_candidate(sample_candidates(), review)
 
 
+def test_shortened_action_quote_recovers_unique_source_without_changing_the_actor_or_outcome():
+    from newsflow.trend.creative_pipeline import expanded_action_quote
+
+    names = {'아라', '루나'}
+    quote = '아라가 뒤를 돌아보며 손짓한다'
+    exact = '아라가 발을 한 번 더 힘껏 눌러 확인한 뒤 뒤를 돌아보며 손짓한다'
+    assert expanded_action_quote(quote, ('빙판 위에 선다. ' + exact + '.', ''), names) == exact
+    for fields in (
+        (exact, '아라가 끈을 확인한 뒤 뒤를 돌아보며 손짓한다.'),
+        (exact.replace('아라가', '루나가'), ''),
+        (exact.replace('손짓한다', '손짓하지 않는다'), ''),
+        (exact.replace('발을', '루나가 발을'), ''),
+    ):
+        assert expanded_action_quote(quote, fields, names) is None
+
+
 def test_clean_script_and_legacy_review_remain_distinct():
     from newsflow.trend.creative_pipeline import ProductionScriptReview
     bundle = sample_candidates()
@@ -143,3 +159,13 @@ def test_clean_script_and_legacy_review_remain_distinct():
     assert 'final_check' not in IndependentReview.model_validate(old).model_dump()
     certified = dict(old, final_check=dict(candidate_id='B', checked_scenes=[1,2,3], corrections=[]))
     assert select_reviewed_candidate(bundle, certified).story.model_dump() == bundle['candidates'][1]['story']
+def test_evidence_expands_registered_appearance_only():
+    from newsflow.trend.creative_pipeline import quoted_with_cast_descriptions
+    cast = {'은지':'단발머리, 낡은 파란 점퍼, 고무신.', '검둥이':'전신 검은 털, 흰 별 무늬.'}
+    quote = '은지가 담장에서 나와 검둥이 앞에 선다'
+    exact = '은지(단발머리, 고무신)가 담장에서 나와 검둥이(검은 털) 앞에 선다'
+    assert quoted_with_cast_descriptions(quote, ('같은 자리에서 '+exact+'.', ''), cast) == exact
+    for change in ('말을 바꿔치기한 뒤', '빨간 점퍼'):
+        assert quoted_with_cast_descriptions(quote, (exact.replace('고무신',change), ''), cast) is None
+    assert quoted_with_cast_descriptions(quote, (exact.replace('앞에', '뒤에'), ''), cast) is None
+

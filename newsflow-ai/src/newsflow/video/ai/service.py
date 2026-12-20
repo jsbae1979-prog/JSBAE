@@ -71,7 +71,7 @@ from .costs import clip_seconds, money, scene_cost
 from .download import MAX_CLIP_BYTES
 from .higgsfield import HiggsfieldProvider
 from .keys import VideoAIKeyStore
-from .policy import DEFAULT_PROMPT, PromptPolicyError, check_prompt, provider_prompt, same_prompt
+from .policy import DEFAULT_PROMPT, OPENING_HEADLINE, PromptPolicyError, check_prompt, provider_prompt, same_prompt
 from .pricing import ModelPricingService
 from .production import (
     COMMON_STYLE,
@@ -234,6 +234,15 @@ class AIVideoCoordinator:
 
     # ------------------------------------------------------------------ plan editing
 
+    @staticmethod
+    def _require_news_review(draft):
+        from newsflow.intelligence.news_source_review import require_verified
+        from newsflow.intelligence.service import IntelligenceError
+        try:
+            require_verified(draft.content, draft.sources)
+        except IntelligenceError as exc:
+            raise AIVideoError(str(exc), 409) from None
+
     def create_plan(self, draft_id: int, duration: int, *, production_job_id: str | None = None,
                     mode: str = "mixed", model_path: str = "", external_tts_consent: bool = False) -> int:
         from newsflow.shortform import allowed_duration, frozen
@@ -250,6 +259,7 @@ class AIVideoCoordinator:
             draft = session.get(ContentDraft, draft_id)
             if draft is None:
                 raise AIVideoError("저장된 대본을 찾지 못했습니다.", 404)
+            self._require_news_review(draft)
             if not allowed_duration(duration, frozen(draft.sources).enabled):
                 raise AIVideoError("15~35초는 숏폼 강조 대본을 선택하세요.")
             try:
@@ -321,7 +331,7 @@ class AIVideoCoordinator:
                     plan_id=plan.id, position=index, start_ms=start, end_ms=end, narration=scene["narration"],
                     caption=scene["caption"], source="generated" if contract or owner or (index == 0 and frozen(draft.sources).enabled and frozen(draft.sources).hook) else "card",
                     prompt=prompts[index] if contract else (
-                        scene_prompt(draft.content["title"], scene["caption"], index) if owner else DEFAULT_PROMPT),
+                        scene_prompt(draft.content["title"], scene["caption"], index) if owner or (index == 0 and (draft.sources or {}).get("origin") != "original_trend_story") else DEFAULT_PROMPT),
                     status="planned",
                     model_path=selected_model.path if contract else "",
                     clip_seconds=lengths[index] if contract else None, estimated_cost="0" if contract else None,
@@ -658,6 +668,11 @@ class AIVideoCoordinator:
             self._locked(session)
             settings = read_settings(self.sessions)  # read under the write lock
             plan = self._plan(session, plan_id, revision)
+            draft = session.get(ContentDraft, plan.draft_id)
+            if draft and draft.sources.get("curation_contract"):
+                self._require_news_review(draft)
+                if plan.draft_revision != draft.revision:
+                    raise AIVideoError("대본이 변경됐습니다. 현재 대본으로 영상 계획을 다시 만드세요.", 409)
             self._reopen_compose(session, plan)
             policy = self.check_full_plan(session, plan)
             pending = self._pending(self._scenes(session, plan_id))
@@ -1237,10 +1252,16 @@ class AIVideoCoordinator:
                 if not problem:
                     try:
                         # Re-checked at send time: a prompt saved under an older rule is never sent.
-                        prompt = provider_prompt(scene.prompt)
+                        prompt = provider_prompt(scene.prompt, opening=scene.position == 0,
+                                clip_timing=((scene.end_ms - scene.start_ms) / 1000, reserved.seconds))
                         contract = read_contract(session, plan.id) or plan_policy(session, plan.id)
                         if contract and contract.get("style") and contract["style"] not in scene.prompt:
-                            prompt += "\n\n" + contract["style"]
+                            style = contract["style"]
+                            if (scene.position == 0 and scene.prompt.startswith(OPENING_HEADLINE)
+                                    and style == COMMON_STYLE and contract.get("origin") != "original_trend_story"):
+                                style = style.replace("no text, logos", "no incidental text, logos").replace(
+                                    "no text or logos", "no incidental text or logos")
+                            prompt += "\n\n" + style
                     except PromptPolicyError:
                         problem = "프롬프트가 현재 정책을 통과하지 못해 제출하지 않았습니다. 프롬프트를 고친 뒤 다시 확인하세요."
                 if problem:

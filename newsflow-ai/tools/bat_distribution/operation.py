@@ -75,6 +75,7 @@ class OperatingRequests(LocalWorkRequests):
     CHARACTER_STORY_REVIEW = re.compile(r'/api/studio/characters/[a-f0-9]{32}/story-review\Z')
     COPIED_MEDIA = re.compile(r'/api/samples/[a-z0-9-]{1,48}/copy-file\Z')
     CHARACTER_CLIP = re.compile(r'/character/[a-f0-9]{32}/clips/(?:[1-9]|[1-5][0-9]|60)\Z')
+    PUBLICATION_POSTER = re.compile(r'/api/studio/publications/[a-f0-9]{32}/thumbnail\Z')
     NEWS_PREVIEW = re.compile(r'/news/[1-9][0-9]*/thumbnail\Z')
 
     CHARACTER_LOCAL_READ = re.compile(r'/api/studio/characters/(?:profiles(?:/char_[a-f0-9]{32}/topics)?|queues(?:/[a-f0-9]{32})?)\Z')
@@ -83,6 +84,10 @@ class OperatingRequests(LocalWorkRequests):
     async def __call__(self, scope, receive, send):
         if scope['type'] == 'http':
             method, path = scope['method'], scope['path']
+            if path.startswith('/api/character-studio'):
+                from .character_studio_access import local_only
+                if local_only(method,path):
+                    return await self.app(scope,receive,send)
             if method == 'POST' and (path == '/video-ai-settings/models' or self.FEED_CHANGE.fullmatch(path)):
                 # Local model registration only. Official pricing can make an
                 # external request and retains its separate execution boundary.
@@ -116,6 +121,18 @@ class OperatingRequests(LocalWorkRequests):
                     delivered = True
                     return {'type': 'http.request', 'body': body, 'more_body': False}
                 return await self.app(scope, replay, send)
+            if re.fullmatch(r'/news/curation/[1-9][0-9]*/review', path) and method in {'GET', 'POST'}:
+                return await self.app(scope, receive, send)
+            if method == "POST" and re.fullmatch(r"/news/script-repair/[1-9][0-9]*/proof", path):
+                return await self.app(scope, receive, send)
+            if method == "GET" and re.fullmatch(r"/news/script-repair/(?:list|[1-9][0-9]*)", path):
+                return await self.app(scope, receive, send)
+            if path == '/news/curation/request-review' and method in {'GET','POST'}:
+                return await self.app(scope, receive, send)
+            cover = r"/api/studio/video-covers/(?:news-[1-9][0-9]{0,17}|(?:character|studio)-[0-9a-f]{32})"
+            if ((method in {"GET","POST"} and re.fullmatch(cover, path))
+                    or (method == "GET" and re.fullmatch(cover+r"/cover-[0-9a-f]{64}\.jpg",path))):
+                return await self.app(scope,receive,send)
             local_settings = method == 'POST' and (self.CHARACTER_SETTINGS.fullmatch(path)
                                                   or self.CHARACTER_VISIBILITY.fullmatch(path)
                                                   or self.CHARACTER_REUSE.fullmatch(path)
@@ -127,6 +144,8 @@ class OperatingRequests(LocalWorkRequests):
                                                   or self.FEED_REVIEW.fullmatch(path)
                                                   or self.FEED_COST.fullmatch(path) or self.FEED_DESIGN_WRITE.fullmatch(path))
             copied_media = method in {'GET', 'HEAD'} and (self.COPIED_MEDIA.fullmatch(path) or self.CHARACTER_CLIP.fullmatch(path)
+                                                       or self.PUBLICATION_POSTER.fullmatch(path)
+                                                       or path == '/api/studio/active-production-ids' 
                                                        or self.CHARACTER_LOCAL_READ.fullmatch(path) or self.FEED_DESIGN_READ.fullmatch(path))
             # Existing authenticated endpoint resolves only a stored source URL.
             # Its public-image TLS/DNS/robots/raster rules remain authoritative;

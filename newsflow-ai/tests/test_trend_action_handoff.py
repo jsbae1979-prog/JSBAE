@@ -57,7 +57,8 @@ def test_predecessor_review_reaches_actual_provider_with_recovered_dialogue(monk
     revised = apply_review(compiled,dict(scenes=[dict(screen_seconds=8)]*2),review)
     second = revised['scenes'][1]
     assert json.loads(second['image_prompt'].splitlines()[-1])['prior_action'] == edit['action']
-    ctx = dict(position=1,plan=revised,reference='image',run_id='example')
+    ctx = dict(position=1,plan=revised,reference='image',run_id='example',
+               images={'scenes':[{},{}]})
     owner = SimpleNamespace(active=lambda:ctx,app=SimpleNamespace(state=SimpleNamespace(sessions=None)))
     fake = SimpleNamespace(model=K3, payload=lambda p,s,r:dict(prompt=p,duration=s))
     for recovered in [None, {'movement':'카이가 “왜지?” 하고 묻는다.'}]:

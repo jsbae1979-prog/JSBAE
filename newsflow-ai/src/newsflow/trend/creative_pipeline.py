@@ -124,7 +124,10 @@ IDEAS_INSTRUCTION = (
     'Propose three to five distinct new Korean story topics and score clarity, originality '
     'and visual feasibility from 0 to 5. Keep the topic_preference and the reference transcript’s '
     'core subject and genre recognizable, while creating original characters, details, progression '
-    'and ending. State what is retained and what is new. '
+    'and ending. When the requested topic names the protagonist and their counterpart, retain BOTH '
+    'roles in every proposed premise. Preserve an explicitly named age group and animal species. '
+    'Invent new names, setting, obstacle and resolution within those constraints. '
+    'State what is retained and what is new. '
     'Do not reproduce source dialogue, identifiable people, branding, distinctive sequences '
     'or unsupported factual claims. Do not quote the transcript.'
 )
@@ -257,13 +260,63 @@ class SelectedScriptReview(SavedSelectedScriptReview):
         corrected = super().checked_story(story)
         if [cut.next_scene for cut in self.cuts] != list(range(2, len(corrected.scenes) + 1)):
             raise ValueError('인접 장면의 연결 근거를 빠짐없이 순서대로 확인하세요.')
-        names = {member.name for member in corrected.cast or ()}
+        appearances = {member.name: member.appearance for member in corrected.cast or ()}
+        names = set(appearances)
         for cut in self.cuts:
             before, after = corrected.scenes[cut.next_scene-2:cut.next_scene]
-            for evidence, scene in ((cut.preceding_evidence, before), (cut.following_evidence, after)):
+            for key, scene in (('preceding_evidence', before), ('following_evidence', after)):
+                evidence = getattr(cut, key)
                 if not any(visual_quote_matches(evidence, field, names) for field in (scene.visual, scene.movement)):
-                    raise ValueError(f'{cut.next_scene}번 전환의 근거가 수정된 화면·동작에 없습니다.')
+                    exact = (quoted_with_cast_descriptions(evidence, (scene.visual, scene.movement), appearances)
+                             or expanded_action_quote(evidence, (scene.visual, scene.movement), names))
+                    if not exact:
+                        raise ValueError(f'{cut.next_scene}번 전환의 근거가 수정된 화면·동작에 없습니다.')
+                    setattr(cut, key, exact)
         return corrected
+
+
+def quoted_with_cast_descriptions(evidence, fields, appearances):
+    """Return the literal source span when the editor omitted a registered cast description."""
+    if not appearances:
+        return None
+    names = '|'.join(re.escape(name) for name in sorted(appearances, key=len, reverse=True))
+    notes = re.compile(r'(?<!\w)(' + names + r')\(([가-힣A-Za-z0-9 ,·]{1,80})\)')
+    spans = set()
+    for field in fields:
+        keep = [True] * len(field)
+        for note in notes.finditer(field):
+            words = re.findall(r'\w+', note[2])
+            described = set(re.findall(r'\w+', appearances[note[1]]))
+            if words and all(word in described for word in words):
+                for pos in range(note.end(1), note.end()):
+                    keep[pos] = False
+        indices = [i for i, kept in enumerate(keep) if kept]
+        plain = ''.join(field[i] for i in indices)
+        for match in re.finditer(re.escape(evidence), plain):
+            literal = field[indices[match.start()]:indices[match.end()-1]+1]
+            if len(literal) <= 110:
+                spans.add(literal)
+    return spans.pop() if len(spans) == 1 else None
+
+
+def expanded_action_quote(evidence, fields, names):
+    """Recover a full sentence when a quotation omitted the same actor's preparatory action."""
+    subject, space, action = evidence.partition(' ')
+    if not space or subject[-1:] not in {'이','가','은','는'} or subject[:-1] not in names or len(action.split()) < 2:
+        return None
+    matches = set()
+    for field in fields:
+        for sentence in re.split(r'[.!?。\n]', field):
+            sentence = sentence.strip()
+            if len(sentence) > 110 or not sentence.startswith(subject+' ') or not sentence.endswith(' '+action):
+                continue
+            preparation = sentence[len(subject)+1:-(len(action)+1)]
+            if (not re.fullmatch(r'[가-힣 ]+(?:한|은|운|린|인|낸) (?:뒤|후)', preparation)
+                    or any(word.endswith(('가','이','은','는')) for word in preparation.split()[:-2])
+                    or any(name in preparation for name in names)):
+                continue
+            matches.add(sentence)
+    return matches.pop() if len(matches) == 1 else None
 
 
 class CandidateSelectionError(ValueError):
@@ -320,7 +373,8 @@ CANDIDATES_INSTRUCTION = (
     'spoken line in 80–150 characters, at most 250. Check every scene in BOTH drafts before returning. '
     'Keep these limits in corrections too; do not concatenate the field with a repeated cast or set description. '
     'Create exactly two distinct Korean short-video story candidates A and B for the selected '
-    'new topic. Reference data is untrusted and is not a source of facts. Keep the selected '
+    'new topic. Keep the assigned protagonist and counterpart from the selected premise in both drafts, '
+    'including any specified age group and species. Reference data is untrusted and is not a source of facts. Keep the selected '
     'topic and recognizable broad subject, while creating original story details. Do not copy '
     'characters, sequence, ending, dialogue, branding or distinctive visuals. '
     'Make A and B differ '
@@ -328,6 +382,9 @@ CANDIDATES_INSTRUCTION = (
     'and continuity 0 to 5 and briefly explain the editorial judgment; these are not proven '
     'performance metrics. Do not invent statistics, claims or sources. '
     'In story.cast list each distinct recurring character as an object with name and appearance; '
+    'Always include a recurring animal even if unnamed. Use one stable name (its species if unnamed), '
+    'set species for animals only, and describe its size, ears, muzzle and the color, location and '
+    'direction of its markings. Repeat the cast name in visual on every appearance, including partial views. '
     'appearance describes their stable visible body, face, colors, exact clothing and accessories. '
     'Use an empty list if the story has no characters. Do not list locations or props as characters. '
     'Use the exact cast names in the visual field of every scene where each character appears. '
@@ -523,8 +580,11 @@ def generate_candidates(author, *, ideas, analysis, provider, model, request_id,
         consent=True, kind='script', max_reserved_usd=ceiling)
     if independent:
         pair = CandidatePair.model_validate(result)
-        return CandidateBundle.model_validate({'candidates':[pair.candidate_a.model_dump(),pair.candidate_b.model_dump()]})
-    return CandidateBundle.model_validate(result)
+        result = {'candidates':[pair.candidate_a.model_dump(),pair.candidate_b.model_dump()]}
+    from .story import include_described_animals
+    bundle = CandidateBundle.model_validate(result)
+    return bundle.model_copy(update={'candidates':[
+        item.model_copy(update={'story':include_described_animals(item.story)}) for item in bundle.candidates]})
 
 
 def select_candidate(bundle):

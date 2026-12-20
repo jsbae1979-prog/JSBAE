@@ -162,7 +162,12 @@ class MetaConnections:
                 grants, choices = (self.direct_factory or discover)(SecretStr(token), self.config())
                 self.direct_pending = {
                     "grants": grants,
-                    "choices": choices,
+                    "choices": [
+                        {**page,
+                         "pageExpiresAt": grant.page_expires_at.isoformat() if grant.page_expires_at else None,
+                         "dataExpiresAt": grant.data_expires_at.isoformat()}
+                        for page in choices for grant in [grants[page["id"]]]
+                    ],
                     "until": monotonic() + 300,
                     "reconnect": reconnect,
                 }

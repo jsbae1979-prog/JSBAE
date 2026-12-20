@@ -112,7 +112,7 @@ def test_token_only_screen_reports_stage_clears_secret_and_never_retries(app,bro
         page.goto(origin+'/studio/settings?tab=accounts')
         panel=page.locator('section').filter(has=page.get_by_role('heading',name='Facebook · Instagram 연결',exact=True)).last
         expect(panel.get_by_text('Synthetic 101',exact=True)).to_be_visible()
-        expect(panel.get_by_text('계정·권한·만료일은 자동으로 확인합니다.',exact=False)).to_be_visible()
+        expect(panel.get_by_text('연결할 페이지와 게시 권한의 만료일을 확인할 수 있습니다.',exact=False)).to_be_visible()
         # The only initially visible entry is the user's token, not manual dates/IDs/secrets.
         expect(panel.locator('input:visible')).to_have_count(1)
         token=panel.get_by_label('본인 사용자 토큰',exact=True)

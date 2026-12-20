@@ -346,6 +346,29 @@ def test_platform_media_profile_rejection(publishing, app, media):
     assert next(item for item in result.results if item["key"] == "video_profile")["status"] == "fail"
 
 
+@pytest.mark.parametrize(("recorded", "seconds", "planned", "passes"), [
+    (22.666667, 22.666667, 23, True),
+    (22.666667, 19.5, 23, False),
+    (None, 22.666667, 23, True),
+    (None, 22.2, 23, False),
+    (180, 180.01, 180, False),
+])
+def test_publish_checks_measured_render_duration(publishing, app, recorded, seconds, planned, passes):
+    service, render_id, _, inspector = publishing
+    with app.state.sessions.begin() as session:
+        job = session.get(RenderJob, render_id)
+        session.get(VideoProject, job.project_id).duration = planned
+        metadata = dict(job.metadata_json)
+        metadata.pop("duration")
+        if recorded is not None:
+            metadata["duration"] = recorded
+        job.metadata_json = metadata
+    inspector.metadata = {**MEDIA, "duration": seconds}
+    result = validation(app, service.validate(create_draft(publishing)))
+    profile = next(item for item in result.results if item["key"] == "video_profile")
+    assert (profile["status"] == "pass") == passes
+
+
 def test_youtube_korean_description_must_fit_byte_budget(publishing, app):
     service, *_ = publishing
     description = "한" * 2000

@@ -200,6 +200,9 @@ def character_visibility(request: Request, job_id: str, scope: str=Form(...), hi
 
 @router.get('/character',response_class=HTMLResponse)
 def studio(request: Request, job_id: str = '', reference_asset: str = ''):
+    from newsflow.studio.resources import studio_dist_root
+    if not job_id and not reference_asset and (studio_dist_root() / 'index.html').is_file():
+        return go('/studio/characters')
     service=request.app.state.character
     try:
         job=service.read(job_id) if job_id else None
@@ -307,7 +310,11 @@ def output(request: Request,job_id: str,download: bool=False):
         path=service.folder(job_id)/'final.mp4'
         if job['state']!='completed' or path.is_symlink() or digest(path)!=job['output']['sha256']:
             raise CharacterError()
-        return FileResponse(path,media_type='video/mp4',filename='character-short.mp4' if download else None)
+        name = None
+        if download:
+            from newsflow.creation.download_names import video_stem
+            name = (video_stem(getattr(service, 'sessions', None), job) or 'character-short') + '.mp4'
+        return FileResponse(path, media_type='video/mp4', filename=name)
     except (CharacterError,OSError):
         raise HTTPException(404,'검증된 완성 영상을 찾지 못했습니다.') from None
 
@@ -323,7 +330,7 @@ def clips(request: Request,job_id: str):
 
 
 @router.get('/character/{job_id}/clips/{position}')
-def clip(request: Request,job_id: str,position: int):
+def clip(request: Request,job_id: str,position: int,download: bool=False):
     service=request.app.state.character
     try:
         job=service.read(job_id)
@@ -335,7 +342,13 @@ def clip(request: Request,job_id: str,position: int):
         path=service.folder(job_id)/filename
         if path.is_symlink() or digest(path)!=scene['sha256']:
             raise CharacterError()
-        return FileResponse(path,media_type='video/mp4')
+        name = None
+        if download:
+            from newsflow.creation.download_names import video_stem
+            stem = video_stem(getattr(service, 'sessions', None), job)
+            if stem:
+                name = stem + (f' ({position})' if len(job['scenes']) > 1 else '') + '.mp4'
+        return FileResponse(path, media_type='video/mp4', filename=name)
     except (CharacterError,StopIteration,OSError):
         raise HTTPException(404,'저장된 장면을 확인하세요.') from None
 

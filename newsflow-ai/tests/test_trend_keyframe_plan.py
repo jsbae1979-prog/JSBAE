@@ -15,6 +15,33 @@ DIRECTIONS = {'scenes': [
 ]}
 
 
+def test_recurring_animal_reappears_from_its_portrait_after_paw_insert():
+    from uuid import uuid4
+    from newsflow.trend.story import Story, include_described_animals
+    from newsflow.trend.keyframe_plan import KeyframeDirections, _check_shot_coverage
+    from newsflow.trend.cast_reference_plan import build
+    from newsflow.trend.scene_continuity import preserve_appearance
+
+    source = copy.deepcopy(STORY)
+    source['scenes'][0] = dict(SCENE, visual='너구리 — 회갈색 털, 눈을 가로지르는 검은 무늬 — 가 보인다')
+    source['scenes'][1] = dict(SCENE, visual='너구리가 자갈 위로 걸어 나온다')
+    original = Story.model_validate(source)
+    animal_story = include_described_animals(original)
+    assert original.cast is None
+    assert include_described_animals(animal_story) is animal_story
+    portrait = build(animal_story.model_dump(), uuid4().hex)['characters'][0]
+    assert portrait['name'] == '너구리' and '눈을 가로지르는 검은 무늬' in portrait['prompt']
+    dirs = KeyframeDirections.model_validate(DIRECTIONS)
+    dirs.scenes[0].end_state = '너구리 앞발만 보인다'
+    assert _check_shot_coverage(animal_story, dirs).scenes[1].requires_new_view
+    dirs.scenes[0].end_state = '너구리 얼굴과 두 귀가 또렷하다'
+    dirs.scenes[1].requires_new_view = False
+    assert not _check_shot_coverage(animal_story, dirs).scenes[1].requires_new_view
+    packet = preserve_appearance({'multi_shots':True,'multi_prompt':[{'prompt':'Walking.'}]},
+        '',{'appearance_continuity':True},{},animal_story.model_dump(),animal_story.scenes[1].model_dump())
+    assert '눈을 가로지르는 검은 무늬' in packet['multi_prompt'][0]['prompt']
+
+
 @pytest.mark.parametrize(('link','setting','supported','expected'), [
     ('same_moment', '수리점 2층 창가', True, 'previous_frame'),
     (None, '수리점 2층 창가', True, 'previous_frame'),
@@ -53,6 +80,25 @@ def test_keyframes_bind_scene_start_and_previous_clip_without_captions():
     assert DIRECTIONS['scenes'][0]['end_state'] in plan['scenes'][0]['motion_prompt']
     assert '비가 오네요' not in plan['scenes'][0]['motion_prompt']
     assert plan['sha256'] == compile_keyframes(STORY, DIRECTIONS, continuation_supported=True)['sha256']
+
+
+def test_recurring_prop_reuses_only_an_established_earlier_still():
+    from newsflow.trend.generated_visual_review import review_payload
+    settings = dict(continuation_supported=True)
+    directions = copy.deepcopy(DIRECTIONS)
+    end = directions['scenes'][1]
+    end.update(connection='cut', cut_reason='반대편 구도')
+    before = compile_keyframes(STORY, directions, **settings)
+    end['recurring_prop'] = None
+    assert compile_keyframes(STORY, directions, **settings) == before
+    end['recurring_prop'] = {'source_position': 0, 'appearance': '손바닥 크기의 물방울 무늬 우산'}
+    plan = compile_keyframes(STORY, directions, **settings)
+    assert plan['scenes'][0] == before['scenes'][0]
+    assert plan['scenes'][1]['prop_source_position'] == 0
+    assert end['recurring_prop']['appearance'] in plan['scenes'][1]['image_prompt']
+    assert review_payload(plan, b'frames')['shot_boundaries'][1]['recurring_prop']['source_scene'] == 1
+    end['recurring_prop']['source_position'] = 1
+    assert 'prop_source_position' not in compile_keyframes(STORY, directions, **settings)['scenes'][1]
 
 
 def test_opening_and_ending_address_different_visible_beats():
@@ -139,6 +185,11 @@ def test_scene_video_payload_reuses_existing_kling_adapter_without_network(tmp_p
     payload = scene_payload(plan, 1, model=model, client=client, reference_url='https://example.com/frame.png')
     assert payload['image_url'] == 'https://example.com/frame.png'
     assert payload['duration'] == 10
+    assert '감탄사' not in payload['prompt']
+    audible = KlingClient(lambda: '', {**settings, 'sound': 'on'}, precise=True,
+                          requester=lambda *args: pytest.fail('network request not allowed'))
+    voiced = scene_payload(plan, 1, model=model, client=audible, reference_url='https://example.com/frame.png')
+    assert '감탄사' in voiced['prompt'] and '한숨' in voiced['prompt']
     assert DIRECTIONS['scenes'][1]['end_state'] in payload['prompt']
     image = tmp_path / 'frame.png'
     Image.new('RGB', (180, 320), 'red').save(image)

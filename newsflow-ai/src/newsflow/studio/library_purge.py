@@ -66,13 +66,17 @@ class LibraryPurge:
         if row.status in ACTIVE:raise PurgeError('busy')
         if session.scalar(select(PublishDraft.id).where(PublishDraft.render_job_id==identifier)) is not None:raise PurgeError('linked')
         if not re.fullmatch(r'video-[a-f0-9]{32}\.mp4',row.output_name):raise PurgeError('path')
+        # Remove only derived JPGs owned by the same render, never another movie's covers.
+        posters=unlinked(self.state.video.outputs/'covers'/Path(row.output_name).stem)
+        extras=[self._file(p,p.stem[6:]) for p in posters.glob("cover-*.jpg")
+                if re.fullmatch(r"cover-[a-f0-9]{64}\.jpg",p.name)]
         old=session.get(WorkspaceRemoval,f'video:{identifier}')
         if old:
             detail=old.detail
             if detail.get('state') not in {'trashed',*PERMANENT}:raise PurgeError('busy')
             if detail.get('output_name')!=row.output_name:raise PurgeError('path')
-            return [self._file(self.state.video.root/'trash/videos'/row.output_name,detail.get('sha256'))]
-        return [self._file(self.state.video.outputs/row.output_name)]
+            return [self._file(self.state.video.root/'trash/videos'/row.output_name,detail.get('sha256'))]+extras
+        return [self._file(self.state.video.outputs/row.output_name)]+extras
 
     def _plan(self,session,item,row):
         # Feed backgrounds/versions may be shared by edits and review copies.
@@ -140,6 +144,10 @@ class LibraryPurge:
             row=session.get(RenderJob,int(value))
             if not row or row.status in ACTIVE:raise PurgeError('busy')
             if session.scalar(select(PublishDraft.id).where(PublishDraft.render_job_id==row.id)) is not None:raise PurgeError('linked')
+            if (re.fullmatch(r"video-[a-f0-9]{32}\.mp4",row.output_name) and
+                    path.parent==self.state.video.outputs/'covers'/Path(row.output_name).stem and
+                    re.fullmatch(r"cover-[a-f0-9]{64}\.jpg",path.name)):
+                return True
             return path in {self.state.video.outputs/row.output_name,self.state.video.root/'trash/videos'/row.output_name}
         if kind=='post':
             row=session.get(ImagePost,int(value))

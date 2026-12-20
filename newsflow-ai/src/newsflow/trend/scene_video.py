@@ -24,12 +24,18 @@ def scene_payload(plan, position, *, model, client, reference_url):
         raise ValueError('영상 모델의 장면 입력 기능을 확인하세요.')
     # KlingClient.payload validates the model-specific duration, prompt and URL
     # and constructs the already-used Higgsfield request shape.
-    return client.payload(scene['motion_prompt'], scene['seconds'], reference_url)
+    payload = client.payload(scene['motion_prompt'], scene['seconds'], reference_url)
+    # The production adapter already directed and signed its payload. Only
+    # decorate plain adapter requests, before the request hash is calculated.
+    if payload.get('prompt') == scene['motion_prompt']:
+        from .scene_continuity import reaction_sound
+        return reaction_sound(payload, scene)
+    return payload
 
 
 def prepare_scene(plan, position, *, model, client, studio, upload_scoped,
                   image_receipt=None, previous_clip=None, output_dir=None,
-                  frame_receipt=None, on_frame=None, ffmpeg=None):
+                  frame_receipt=None, on_frame=None, ffmpeg=None, inspect_opening=None):
     """Resolve a verified local frame and hand it to the existing scoped uploader.
 
     upload_scoped must authorize this run, provider and image before uploading.
@@ -57,6 +63,8 @@ def prepare_scene(plan, position, *, model, client, studio, upload_scoped,
             raise ValueError('이어지는 장면의 프레임 기록이 필요합니다.')
         on_frame(frame['clip_sha256'], frame['sha256'])
     # The caller can persist this hash and bind its scoped upload to it.
+    if inspect_opening:
+        inspect_opening(frame)
     reference_url = upload_scoped(frame['path'], frame['sha256'])
     return {'payload': scene_payload(plan, position, model=model, client=client,
                                      reference_url=reference_url),
@@ -87,7 +95,7 @@ def submit_scene(journal, identifier, plan, position, *, model, payload, submit_
 
 
 def observe_scene(journal, identifier, plan, position, *, model, output_dir,
-                  check_scoped, fetch_scoped, ffprobe=None):
+                  check_scoped, fetch_scoped, ffprobe=None, verify_partial=False):
     """Observe one accepted request and validate its local clip; never submit.
 
     The supplied callbacks reuse the authorized provider's check and fetch.
@@ -118,7 +126,8 @@ def observe_scene(journal, identifier, plan, position, *, model, output_dir,
     if status.state in {'failed', 'nsfw', 'canceled'}:
         journal.finish_observe(identifier, plan, position, model=model, state=status.state)
         return {'state': status.state, 'position': position}
-    if status.state != 'completed' or target.exists() or target.is_symlink():
+    if (status.state != 'completed' or target.is_symlink() or target.is_junction()
+            or (target.exists() and not verify_partial)):
         raise ValueError('완성 장면 또는 기존 파일을 확인하세요. 덮어쓰지 않습니다.')
     result = fetch_scoped(status, target)
     if (target.is_symlink() or target.is_junction() or not target.is_file()

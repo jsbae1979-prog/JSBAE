@@ -224,6 +224,31 @@ class ElevenLabsTTS:
             settings['stability'] = stability
         return settings
 
+    def synthesize_news_pickup(self, text, target, voice, speech, *, cancel, position, count, scene_text):
+        self.synthesize_news_timed(text, target, voice, 120, speech, cancel=cancel, position=position,
+                                   count=count, direction_text=scene_text)
+        return self.news_character_times
+
+    def synthesize_news_timed(self, text, target, voice, seconds, speech, *, cancel, position, count, direction_text=None):
+        from dataclasses import replace
+        direction_text = direction_text or text
+        article_tone = getattr(self,"config",{}).get("news_delivery")
+        sentence = direction_text.rstrip().rstrip('”’"').rstrip()
+        if sentence.endswith("?"):
+            delivery, adjustment = "curious", -2 if position == 0 else 0
+        elif re.search(r"(?:보세요|살펴보시죠|기억해 두세요)[.!]?$",sentence):
+            delivery, adjustment = "reflective", -1
+        elif article_tone == "urgent" and position != count-1:
+            delivery, adjustment = "urgent", 0
+        elif article_tone == "reflective" and position != count-1:
+            delivery, adjustment = "reflective", 0
+        elif any(word in sentence for word in ("반면","그런데","반대로","오히려")):
+            delivery, adjustment = "conversational", 0
+        else:
+            delivery, adjustment = "conversational", 0 if position == count-1 else -1
+        directed = replace(speech, rate=max(-5, min(5, speech.rate + adjustment)))
+        return self.synthesize_timed(text, target, voice, seconds, directed, cancel=cancel, delivery=delivery)
+
     def _cache_digest(self, text, speech, delivery=None):
         secret = self.keys.key()
         if secret and secret in text:
@@ -303,6 +328,7 @@ class ElevenLabsTTS:
         # This explicit synthesis request is limited by characters, not historical monthly usage.
         if type(config.get("job_limit")) is not int or not 1 <= config["job_limit"] <= 10000 or len(text) > config["job_limit"]:
             raise TTSError("이번 음성 요청의 글자 수가 1회 실행 한도를 넘습니다.")
+        self.news_character_times = None
         settings = self._delivery_settings(speech, delivery)
         digest = self._cache_digest(text, speech, delivery)
         self.root.mkdir(parents=True, exist_ok=True)
@@ -321,6 +347,8 @@ class ElevenLabsTTS:
                         and hashlib.sha256(cache.read_bytes()).hexdigest() == previous["sha256"]):
                     self.attribution_required = previous.get("attribution_required", True)
                     shutil.copyfile(cache, target)
+                    if previous.get("character_times_ms"):
+                        self.news_character_times = (text, previous["character_times_ms"])
                     return previous["cues"]
                 raise TTSError("동일 외부 음성 요청의 결과 불명·캐시 손상: 중복 청구 방지를 위해 재요청을 차단했습니다.")
             if any(item["state"] != "completed" and not rejected_payment(item) for item in ledger.values()):
@@ -347,6 +375,12 @@ class ElevenLabsTTS:
                     output.setframerate(24000)
                     output.writeframes(pcm)
                 cues = alignment_cues(text, response.get("alignment"), wav_duration(cache))
+                if delivery is not None:
+                    alignment = response["alignment"]
+                    times = [[round(a*1000),round(b*1000)] for a,b in zip(
+                        alignment["character_start_times_seconds"],alignment["character_end_times_seconds"],strict=True)]
+                    ledger[digest]["character_times_ms"] = times
+                    self.news_character_times = (text,times)
                 ledger[digest].update(state="completed", cues=cues,
                                       reported_credits=self.reported_credits,
                                       attribution_required=self.attribution_required,
@@ -380,3 +414,4 @@ class ElevenLabsTTS:
         self.synthesize_timed(text, target, voice, seconds, speech)
         if wav_duration(target) > seconds + .05:
             raise TTSError("외부 음성이 영상 길이를 초과했습니다.")
+

@@ -4,10 +4,11 @@ import time
 from .provider import ProviderResponseError, ProviderUnavailableError
 
 
-def read_message(response, *, limit, deadline, cancelled, clock=time.monotonic):
+def read_message(response, *, limit, deadline, cancelled, clock=None, output_limit=None):
+    clock = clock or time.monotonic
     started = False
-    block = False
-    closed = False
+    next_index = 0
+    block_open = False
     delta_seen = False
     parts = []
     usage = {}
@@ -43,7 +44,7 @@ def read_message(response, *, limit, deadline, cancelled, clock=time.monotonic):
         if text or not data:
             continue
         count += 1
-        if count > 20000:
+        if count > 200000:
             raise ProviderResponseError('API 스트림 이벤트 제한을 초과했습니다.')
         try:
             item = json.loads('\n'.join(data))
@@ -59,33 +60,34 @@ def read_message(response, *, limit, deadline, cancelled, clock=time.monotonic):
                 usage = dict(item['message'].get('usage', {}))
             elif event == 'content_block_start':
                 value = item['content_block']
-                if not started or block or closed or item['index'] != 0 or value['type'] != 'text':
+                if not started or block_open or delta_seen or item['index'] != next_index or value['type'] != 'text':
                     raise ValueError
-                block = True
+                block_open = True
                 parts.append(value['text'])
             elif event == 'content_block_delta':
                 value = item['delta']
-                if not block or closed or item['index'] != 0 or value['type'] != 'text_delta':
+                if not block_open or item['index'] != next_index or value['type'] != 'text_delta':
                     raise ValueError
                 parts.append(value['text'])
             elif event == 'content_block_stop':
-                if not block or closed or item['index'] != 0:
+                if not block_open or item['index'] != next_index:
                     raise ValueError
-                closed = True
+                block_open = False
+                next_index += 1
             elif event == 'message_delta':
-                if not started or not closed:
+                if block_open or not next_index:
                     raise ValueError
                 reason = item['delta'].get('stop_reason', reason)
                 usage.update(item.get('usage', {}))
                 delta_seen = delta_seen or 'output_tokens' in item.get('usage', {})
             elif event == 'message_stop':
-                if not started or not closed or not delta_seen or not isinstance(reason, str):
+                if block_open or not next_index or not delta_seen or not isinstance(reason, str):
                     raise ValueError
                 if not all(type(usage.get(k)) is int and usage[k] >= 0 for k in ('input_tokens','output_tokens')):
                     raise ValueError
                 result = {'stop_reason': reason, 'content': [{'type':'text','text': ''.join(parts)}], 'usage':usage}
                 raw = json.dumps(result, ensure_ascii=False).encode('utf8')
-                if len(raw) > limit:
+                if len(raw) > (limit if output_limit is None else output_limit):
                     raise ValueError
                 return raw
             # Ping and future unrelated event types cannot manufacture completion.

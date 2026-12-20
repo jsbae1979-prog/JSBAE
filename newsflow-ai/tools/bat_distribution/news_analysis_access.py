@@ -5,6 +5,7 @@ claims the request durably, and uses the normal per-request budget. Decryption
 is scoped to this request's selected provider; environment keys are never used.
 """
 from contextvars import ContextVar
+import re
 from urllib.parse import parse_qs
 from newsflow.intelligence.api_settings import APIBudgetService
 from newsflow.intelligence.credentials import AIKeyStore, AnthropicKeyStore, CredentialError
@@ -50,18 +51,31 @@ class NewsAnalysisAccess:
         app.state.news_analysis_access = self
 
     def active_key(self, provider):
-        if (_ACTIVE.get() not in {(self, provider, PATH), (self, provider, SELECTED_PATH), (self, provider, SCRIPT_PATH)} or provider not in self.keys):
+        if (_ACTIVE.get() not in {(self, provider, PATH), (self, provider, SELECTED_PATH), (self, provider, SCRIPT_PATH), (self, provider, 'local_review'), (self, provider, 'script_verify')} or provider not in self.keys):
             raise CredentialError('현재 승인된 뉴스 분석 요청이 아닙니다.')
 
     def service(self, request, provider=None):
         selected = provider if provider is not None else read_studio_settings(self.app.state.sessions)['provider']
         self.active_key(selected)
-        return _Service(self, key_store=self.keys['openai'], api_key_stores=self.keys,
+        return _Service(self, narration_root=self.profile, key_store=self.keys['openai'], api_key_stores=self.keys,
                         api_providers=self.providers, api_budget=self.budget)
 
     def wrap(self, normal, authenticated):
         owner = self
         async def call(scope, receive, send):
+            repair = re.fullmatch(r"/news/script-repair/([1-9][0-9]*)(/verify)?", scope.get("path", ""))
+            if scope.get("type") == "http" and scope.get("method") == "POST" and repair:
+                from newsflow.db.models import IntelligenceRun
+                with owner.app.state.sessions() as session:
+                    run = session.get(IntelligenceRun, int(repair[1]))
+                    selected = run.provider if run and run.kind == "script" else None
+                if selected not in owner.keys:
+                    return await normal(scope, receive, send)
+                token = _ACTIVE.set((owner, selected, "script_verify" if repair[2] else "local_review"))
+                try:
+                    return await authenticated(scope, receive, send)
+                finally:
+                    _ACTIVE.reset(token)
             if scope.get('type')!='http' or scope.get('method')!='POST' or scope.get('path') not in {PATH, SELECTED_PATH, SCRIPT_PATH}:
                 return await normal(scope,receive,send)
             selected = read_studio_settings(owner.app.state.sessions)['provider']

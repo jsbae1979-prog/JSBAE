@@ -232,7 +232,10 @@ class YouTubeHTTPSIdentityTransport:
         require_production_activation()
         if not isinstance(access_token, SecretStr):
             raise IdentityError("transport_invalid")
-        endpoint = YOUTUBE_CHANNELS_ENDPOINT + "?" + urlencode({"part": "id", "mine": "true"})
+        endpoint = YOUTUBE_CHANNELS_ENDPOINT + "?" + urlencode({
+            "part": "id,snippet", "mine": "true",
+            "fields": "kind,nextPageToken,pageInfo/totalResults,items(kind,id,snippet(title,customUrl))",
+        })
         request = Request(endpoint, method="GET", headers={
             "Accept": "application/json", "Authorization": "Bearer " + access_token.get_secret_value(),
         })
@@ -305,7 +308,7 @@ def _unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return result
 
 
-def _channel_response(response: IdentityHTTPResponse) -> str:
+def _channel_item(response: IdentityHTTPResponse) -> dict:
     if type(response) is not IdentityHTTPResponse or not isinstance(response.body, bytes):
         raise IdentityError("response_invalid")
     if response.status == 401:
@@ -339,11 +342,15 @@ def _channel_response(response: IdentityHTTPResponse) -> str:
             raise ValueError
         if item.get("kind") not in {None, "youtube#channel"}:
             raise ValueError
-        return item["id"]
+        return item
     except IdentityError:
         raise
     except Exception:  # noqa: BLE001 - provider response and JSON diagnostics may contain sensitive data
         raise IdentityError("response_invalid") from None
+
+
+def _channel_response(response: IdentityHTTPResponse) -> str:
+    return _channel_item(response)["id"]
 
 
 class YouTubeIdentityAdapter:

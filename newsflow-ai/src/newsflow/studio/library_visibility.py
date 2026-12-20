@@ -1,9 +1,9 @@
 """Library-only, reversible visibility; original work and media stay untouched."""
-from contextlib import nullcontext
+from contextlib import ExitStack
 import json
 import re
 
-from filelock import Timeout
+from filelock import FileLock, Timeout
 from sqlalchemy import select
 
 from newsflow.character.schema import CharacterError
@@ -19,13 +19,18 @@ class LibraryVisibilityError(ValueError):
     """Constant error codes only; never expose internal paths or provider data."""
 
 
-def parse_items(raw):
+STUDIO_ITEM = re.compile(r'character-studio:[a-f0-9]{32}\Z')
+
+
+def parse_items(raw, *, allow_studio=False):
     try:
         values = json.loads(raw) if isinstance(raw, str) else raw
     except (TypeError, ValueError):
         raise LibraryVisibilityError('invalid') from None
     if (not isinstance(values, list) or not 1 <= len(values) <= 100
-            or any(not isinstance(value, str) or not IDENTIFIER.fullmatch(value) for value in values)
+            or any(not isinstance(value, str) or not (
+                IDENTIFIER.fullmatch(value) or (allow_studio and STUDIO_ITEM.fullmatch(value))
+            ) for value in values)
             or any(value.split(':', 1)[0] in {'news', 'image', 'post', 'feed'}
                    and int(value.split(':')[1]) > 9223372036854775807 for value in values)
             or len(set(values)) != len(values)):
@@ -34,13 +39,23 @@ def parse_items(raw):
 
 
 class LibraryVisibility:
-    def __init__(self, sessions, character):
+    def __init__(self, sessions, character, studio=None):
         self.sessions, self.character = sessions, character
+        self.studio = studio
 
     def _item(self, session, identifier, *, removing):
         kind, value = identifier.split(':', 1)
         status = ''
-        if kind == 'character':
+        if kind == 'character-studio':
+            from .character_library import committed_movie
+            try:
+                job, _ = committed_movie(self.studio, value)
+            except (OSError, KeyError, ValueError, TypeError):
+                raise LibraryVisibilityError('missing') from None
+            title, status = job.get('title', '캐릭터 쇼츠'), job.get('status')
+            if removing and status != 'complete':
+                raise LibraryVisibilityError('busy')
+        elif kind == 'character':
             try:
                 job = self.character.read(value)
             except (CharacterError, OSError, ValueError):
@@ -89,14 +104,27 @@ class LibraryVisibility:
         if removing and status in ACTIVE:
             raise LibraryVisibilityError('busy')
         return {'id': identifier, 'title': str(title), 'kind': kind, 'state': 'hidden',
-                'originalStatus': status, 'purgeable': kind != 'feed'}
+                'originalStatus': status, 'purgeable': kind not in {'feed', 'character-studio'}}
 
     def change(self, items, *, hidden):
-        identifiers = parse_items(items)
-        # Share the existing engine lock, without waiting for an active operation.
-        lock = self.character.lock() if any(x.startswith('character:') for x in identifiers) else nullcontext()
+        # Reversible library markers only. Permanent purge does not accept studio project IDs.
+        identifiers = parse_items(items, allow_studio=self.studio is not None)
         try:
-            with lock, self.sessions.begin() as session:
+            with ExitStack() as stack:
+                if any(x.startswith('character:') for x in identifiers):
+                    stack.enter_context(self.character.lock())
+                for item in sorted(x for x in identifiers if STUDIO_ITEM.fullmatch(x)):
+                    from newsflow.character.registry import safe_path
+                    try:
+                        folder = self.studio.folder(item.split(':')[1])
+                        if not folder.is_dir():
+                            raise LibraryVisibilityError('missing')
+                        stack.enter_context(FileLock(safe_path(folder / 'worker.lock', folder), timeout=0))
+                    except (OSError, CharacterError) as exc:
+                        if isinstance(exc, Timeout):
+                            raise
+                        raise LibraryVisibilityError('missing') from None
+                session = stack.enter_context(self.sessions.begin())
                 session.connection().exec_driver_sql('BEGIN IMMEDIATE')
                 details = {identifier: self._item(session, identifier, removing=hidden) for identifier in identifiers}
                 # Validate the entire request before changing even the first marker.
@@ -120,11 +148,11 @@ class LibraryVisibility:
             result = []
             for row in rows:
                 identifier = row.key.removeprefix(PREFIX)
-                if not IDENTIFIER.fullmatch(identifier):
+                if not (IDENTIFIER.fullmatch(identifier) or STUDIO_ITEM.fullmatch(identifier)):
                     continue
                 detail = row.detail if isinstance(row.detail, dict) else {}
                 if detail.get('state')=='purged':continue
                 result.append({'id': identifier, 'title': str(detail.get('title', '보관한 콘텐츠')),
-                               **({'purgeable': False} if identifier.startswith('feed:') else {}), 'kind': identifier.split(':', 1)[0], 'updatedAt': row.created_at.isoformat(),
+                               **({'purgeable': False} if identifier.startswith(('feed:', 'character-studio:')) else {}), 'kind': identifier.split(':', 1)[0], 'updatedAt': row.created_at.isoformat(),
                                'technicalStatus': detail.get('state') if detail.get('state') in {'purging','purge_failed'} else 'hidden'})
             return result

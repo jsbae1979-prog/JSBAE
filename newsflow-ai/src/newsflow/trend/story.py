@@ -41,6 +41,7 @@ class CastMember(BaseModel):
     model_config = ConfigDict(extra='forbid', strict=True)
     name: str = Field(min_length=1, max_length=30)
     appearance: str = Field(min_length=1, max_length=250)
+    species: str | None = Field(default=None, min_length=1, max_length=50, exclude_if=lambda value: value is None)
 
     @field_validator('name', 'appearance')
     @classmethod
@@ -48,6 +49,26 @@ class CastMember(BaseModel):
         value=' '.join(value.split())
         if not value: raise ValueError('인물 정보를 확인하세요.')
         return value
+
+
+def include_described_animals(story):
+    """Recover an explicitly described recurring animal in a newly generated story."""
+    from .identity_selection import _mentions
+    cast = list(story.cast or [])
+    visuals = [scene.visual for scene in story.scenes]
+    # Free-form species are accepted in cast. For omitted entries only use
+    # explicit descriptions following an unambiguous Korean species label.
+    pattern = r'(?<![가-힣])(너구리|오소리|라쿤|여우|토끼|고양이|강아지|다람쥐|사슴|호랑이|판다|수달|펭귄)\s*(?:[—–]\s*([^—–]{2,100})\s*[—–]|[（(]([^()（）]{2,100})[)）])'
+    for visual in visuals:
+        for match in re.finditer(pattern, visual):
+            species, dash, bracket = match.groups()
+            appearance = (dash or bracket).strip()
+            if (len(cast) >= 8 or any(p.name == species or p.species == species or species in p.appearance for p in cast)
+                    or not re.search(r'털|얼굴|눈|귀|부리|무늬|꼬리', appearance)
+                    or sum(_mentions(species, v) for v in visuals) < 2):
+                continue
+            cast.append(CastMember(name=species, species=species, appearance=appearance))
+    return story.model_copy(update={'cast':cast}) if cast != list(story.cast or []) else story
 
 
 class Story(BaseModel):

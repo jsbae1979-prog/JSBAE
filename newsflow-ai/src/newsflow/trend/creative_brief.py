@@ -52,6 +52,8 @@ INSTRUCTION = (
     '2–8 scenes, each 3–15 seconds; all scene lengths must add up exactly to the total. '
     'Every scene needs concise visual, movement, narration and caption fields. '
     'Keep a consistent subject, clothing, location and key props across connected scenes. '
+    'Include recurring animals, even unnamed ones, in cast with a stable name, species, size, muzzle, '
+    'ears and distinctive markings. Use that name in visual every time the animal is visible. '
     'Describe the starting arrangement and one clear physical action in each scene, '
     'and make the next scene follow the previous action when the story calls for continuity. '
     'Match narration and caption to what is actually shown, with short spoken sentences '

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import { Panel } from "./shared";
+import { Panel, PlatformIcon } from "./shared";
 import { metaRequest, metaState } from "./MetaAccounts";
+import ImagePlatforms from "./ImagePlatforms";
 
 function StorageForm({
   id,
@@ -77,10 +78,12 @@ export default function MetaPublishPanel({
   csrf,
   contentId,
   caption,
+  image = false, platformFilter,
 }: {
   csrf: string;
   contentId: string;
   caption: string;
+  image?: boolean; platformFilter?: string;
 }) {
   const [data, setData] = useState<any>(null),
     [targets, setTargets] = useState<string[]>([]),
@@ -111,7 +114,7 @@ export default function MetaPublishPanel({
     setBusy(true);
     setError("");
     try {
-      await metaRequest(path, csrf, values);
+      await metaRequest(path, csrf, values); window.dispatchEvent(new Event("newsflow:publication-update"));
       await load();
     } catch (e) {
       setError((e as Error).message);
@@ -120,26 +123,140 @@ export default function MetaPublishPanel({
       setBusy(false);
     }
   }
+  useEffect(() => {
+    if (!platformFilter || !data) return;
+    const eligible = (data.accounts ?? []).filter((a: any) => a[platformFilter+"Ready"]);
+    if (eligible.length === 1) setTargets([eligible[0].id+":"+platformFilter]);
+  }, [data, platformFilter]);
   const rows = (data?.publications ?? []).filter(
-    (row: any) => row.contentId === contentId,
+    (row: any) => row.contentId === contentId && (!platformFilter || row.platform === platformFilter),
   );
-  return (
-    <Panel title="Facebook · Instagram 다중 계정 게시">
-      <p>
-        현재 선택한 콘텐츠를 게시할 계정을 고르세요. 대상별로 전송·최종 게시
-        결과를 확인합니다.
-      </p>
+  const pending = rows.find((row: any) => row.platform === "instagram" && !row.errorCode &&
+    ["processing", "published_unverified"].includes(row.state));
+  useEffect(() => {
+    if (!pending || busy || data?.executionReady === false) return;
+    let active = true;
+    let timer: number;
+    async function check() {
+      if (!active) return;
+      if (!document.hidden && !lock.current) {
+        try {
+          const result = await metaRequest(`publications/${pending.id}/check`, csrf, {});
+          if (!active) return;
+          if (result.state !== pending.state || result.errorCode) {
+            await load();
+            if (result.state === "published") window.dispatchEvent(new Event("newsflow:publication-update"));
+            return;
+          }
+        } catch (e) {
+          if (active) setError((e as Error).message);
+          return;
+        }
+      }
+      if (active) timer = window.setTimeout(check, 10000);
+    }
+    timer = window.setTimeout(check, pending.state === "published_unverified" ? 750 : 5000);
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [pending?.id, pending?.state, busy, data?.executionReady, csrf]);
+  return (<>
+    {image && <Panel title="게시 플랫폼">
+      <ImagePlatforms accounts={data?.accounts ?? []} busy={busy || !data} targets={targets} select={next=>{setTargets(next);setReviewed(false);}} />
+    </Panel>}
+    <Panel title={image || platformFilter ? "게시 설정" : "게시 플랫폼"} className="mg-meta-targets">
+      {!data && !error && <p role="status">연결 계정 확인 중…</p>}
       {error && <p role="alert">{error}</p>}
+      {busy && (
+        <p role="status" aria-live="polite">
+          전송·처리 중… 완료될 때까지 다시 누르지 마세요.
+        </p>
+      )}
+      {rows.map((row: any) => (
+        <article key={row.id} className="mg-panel">
+          <strong>
+            {row.platform} ·{" "}
+            {data?.accounts.find((a: any) => a.id === row.connectionId)
+              ?.label ?? row.targetId}
+          </strong>
+          <p role="status">
+            {metaState(row.state)}{" "}
+            {row.errorCode && `· ${row.canRetry ? "파일 전송 실패 · 게시 전" : metaState(row.errorCode)}`}
+          </p>
+          {row.state === "published" && row.permalink &&
+            <a href={row.permalink} target="_blank" rel="noreferrer">Instagram 게시물 열기 ↗</a>}
+          <details>
+            <summary>게시 문구 · 결과</summary>
+            <p style={{ whiteSpace: "pre-wrap" }}>{row.caption}</p>
+            <p>대상 ID: {row.targetId}</p>
+            {row.remoteId && <p>결과 ID: {row.remoteId}</p>}
+            {row.publishedAt && (
+              <time>{new Date(row.publishedAt).toLocaleString()}</time>
+            )}
+          </details>
+          {(row.state === "draft" || row.canRetry) && (
+            <>
+              <p>
+                {data?.transferModes?.[row.id] === "direct"
+                  ? "프로그램에서 Meta로 직접 업로드"
+                  : data?.transferModes?.[row.id] === "local"
+                    ? "이 PC에서 임시 주소로 전달 · 처리 완료까지 앱을 켜 두세요."
+                  : data?.storageReady?.[row.id]
+                    ? "전송 승인 시 자동 업로드"
+                    : "Instagram 이미지 전달 방식을 설정에서 준비하세요."}
+              </p>
+              {data?.transferModes?.[row.id] !== "direct" &&
+                !data?.storageReady?.[row.id] && (
+                  <>
+                    <a href="/studio/settings?tab=accounts">
+                      자동 업로드 연결 설정
+                    </a>
+                    <StorageForm id={row.id} busy={busy} save={act} />
+                  </>
+                )}
+            </>
+          )}
+          {(row.state === "draft" || row.canRetry) && (
+            <button
+              disabled={
+                busy ||
+                !(data?.storageReady?.[row.id] ?? data?.mediaReady) ||
+                data?.executionReady === false
+              }
+              onClick={() => void act(`publications/${row.id}/send`, { consent: "true", retry: row.canRetry ? "true" : "false" })}
+            >
+              {row.canRetry ? "파일 다시 전송" : "전송 승인"}{row.platform === "facebook" ? " · 게시" : ""}
+            </button>
+          )}
+          {row.state !== "ready" && (["processing", "published_unverified"].includes(
+            row.state,
+          ) ||
+            row.canCheck) && (
+            <button
+              disabled={busy || data?.executionReady === false}
+              onClick={() => act(`publications/${row.id}/check`, {})}
+            >
+              처리 · 게시 결과 확인
+            </button>
+          )}
+          {row.state === "ready" && (
+            <button
+              disabled={busy || data?.executionReady === false}
+              onClick={() => void act(`publications/${row.id}/publish`, { consent: "true" })}
+            >
+              {image ? "Instagram 피드에 게시" : "Instagram 릴스로 게시"}
+            </button>
+          )}
+        </article>
+      ))}
       {data?.executionReady === false && (
         <p>Meta 실행 연결이 준비되기 전에는 게시 준비만 저장할 수 있습니다.</p>
       )}
-      {!data?.accounts?.length && (
+      {!image && data && !data.accounts?.length && (
         <a href="/studio/settings?tab=accounts">설정에서 Meta 계정 연결</a>
       )}
-      {data?.accounts?.map((a: any) => (
+      {!image && data?.accounts?.map((a: any) => (
         <div key={a.id}>
           <strong>{a.label}</strong>
-          {["facebook", "instagram"].map((platform) => {
+          {(platformFilter ? [platformFilter] : ["facebook", "instagram"]).map((platform) => {
             const key = a.id + ":" + platform;
             const enabled =
               platform === "facebook" ? a.facebookReady : a.instagramReady;
@@ -169,7 +286,7 @@ export default function MetaPublishPanel({
                     setReviewed(false);
                   }}
                 />
-                {platform === "facebook"
+                <PlatformIcon id={platform} />{platform === "facebook"
                   ? "Facebook 페이지"
                   : `Instagram @${a.instagramName ?? "미연결"}`}
               </label>
@@ -191,7 +308,7 @@ export default function MetaPublishPanel({
           checked={reviewed}
           onChange={(e) => setReviewed(e.target.checked)}
         />
-        선택 계정·콘텐츠·문구와 권리·출처·AI 표시를 확인했습니다.
+        게시 계정·문구·권리 확인
       </label>
       <button
         disabled={
@@ -213,110 +330,6 @@ export default function MetaPublishPanel({
       >
         대상별 게시 준비 저장
       </button>
-      <p>
-        전송 승인 후 파일을 자동 업로드합니다. 직접 전송 가능한 콘텐츠에는 외부
-        저장소가 필요 없습니다.
-      </p>
-      {busy && (
-        <p role="status" aria-live="polite">
-          전송·처리 중… 완료될 때까지 다시 누르지 마세요.
-        </p>
-      )}
-      {rows.map((row: any) => (
-        <article key={row.id} className="mg-panel">
-          <strong>
-            {row.platform} ·{" "}
-            {data?.accounts.find((a: any) => a.id === row.connectionId)
-              ?.label ?? row.targetId}
-          </strong>
-          <p>
-            {metaState(row.state)}{" "}
-            {row.errorCode && `· ${metaState(row.errorCode)}`}
-          </p>
-          <details>
-            <summary>게시 문구 · 결과</summary>
-            <p style={{ whiteSpace: "pre-wrap" }}>{row.caption}</p>
-            <p>대상 ID: {row.targetId}</p>
-            {row.remoteId && <p>결과 ID: {row.remoteId}</p>}
-            {row.publishedAt && (
-              <time>{new Date(row.publishedAt).toLocaleString()}</time>
-            )}
-          </details>
-          {row.state === "draft" && (
-            <>
-              <p>
-                {data?.transferModes?.[row.id] === "direct"
-                  ? "프로그램에서 Meta로 직접 업로드"
-                  : data?.transferModes?.[row.id] === "local"
-                    ? "이 PC에서 임시 주소로 전달 · 처리 완료까지 앱을 켜 두세요."
-                  : data?.storageReady?.[row.id]
-                    ? "전송 승인 시 자동 업로드"
-                    : "Instagram 이미지 전달 방식을 설정에서 준비하세요."}
-              </p>
-              {data?.transferModes?.[row.id] !== "direct" &&
-                !data?.storageReady?.[row.id] && (
-                  <>
-                    <a href="/studio/settings?tab=accounts">
-                      자동 업로드 연결 설정
-                    </a>
-                    <StorageForm id={row.id} busy={busy} save={act} />
-                  </>
-                )}
-            </>
-          )}
-          {row.state === "draft" && (
-            <button
-              disabled={
-                busy ||
-                !(data?.storageReady?.[row.id] ?? data?.mediaReady) ||
-                data?.executionReady === false
-              }
-              onClick={() => {
-                if (
-                  window.confirm(
-                    `${row.platform} 대상 ${row.targetId}에 이 문구와 콘텐츠를 전송할까요? Facebook은 즉시 게시됩니다.`,
-                  )
-                )
-                  void act(`publications/${row.id}/send`, { consent: "true" });
-              }}
-            >
-              전송 승인{row.platform === "facebook" ? " · 게시" : ""}
-            </button>
-          )}
-          {(["processing", "ready", "published_unverified"].includes(
-            row.state,
-          ) ||
-            row.canCheck) && (
-            <button
-              disabled={busy || data?.executionReady === false}
-              onClick={() => act(`publications/${row.id}/check`, {})}
-            >
-              처리 · 게시 결과 확인
-            </button>
-          )}
-          {row.state === "ready" && (
-            <button
-              disabled={busy || data?.executionReady === false}
-              onClick={() => {
-                if (
-                  window.confirm(
-                    `Instagram 대상 ${row.targetId}에 최종 게시할까요?`,
-                  )
-                )
-                  void act(`publications/${row.id}/publish`, {
-                    consent: "true",
-                  });
-              }}
-            >
-              Instagram 최종 게시 승인
-            </button>
-          )}
-        </article>
-      ))}
-      <p>
-        예약 게시와 자동 재시도는 하지 않습니다. PC가 꺼지면 상태 확인도
-        멈춥니다.
-      </p>
-    </Panel>
+    </Panel></>
   );
 }

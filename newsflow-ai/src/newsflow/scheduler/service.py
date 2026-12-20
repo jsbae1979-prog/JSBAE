@@ -60,6 +60,8 @@ class Scheduler:
         self.thread: Thread | None = None
         self.last_error = ""
         self.content_factory = content_factory
+        self._check_restart = True
+        self._scene_directory = data_dir / 'trend-scene-videos'
 
     @contextmanager
     def _exclusive(self) -> Iterator[None]:
@@ -215,7 +217,8 @@ class Scheduler:
                           reference_video_id='', reference_analysis_enabled=False, reference_audio_enabled=False,
                           image_first_enabled=False, image_selection=None, image_first_video_settings=None,
                           audio_first_enabled=False, creative_candidates_enabled=False, independent_review_enabled=False,
-                          narration_enabled=True, narration_voice_id=None, direct=False, art_style='', restyle_source=''):
+                          narration_enabled=True, narration_voice_id=None, direct=False, art_style='', restyle_source='', narrator_choices=None,
+                          allow_video_extension=False):
         """Save a future original trend-video scope without starting provider work."""
         from types import SimpleNamespace
         from .content_workflow import WorkflowError, make_options, validate_authorization
@@ -255,6 +258,13 @@ class Scheduler:
                 if not isinstance(narration_voice_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,100}', narration_voice_id):
                     raise ValueError('내레이션 목소리를 확인하세요.')
                 policy['narration_voice_id'] = narration_voice_id
+            if narrator_choices:
+                from newsflow.trend.narrator import DESCRIPTORS
+                if (not narration_enabled or not narration_voice_id or not isinstance(narrator_choices, dict)
+                        or any(t not in DESCRIPTORS or not isinstance(v, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,100}', v)
+                               for t, v in narrator_choices.items())):
+                    raise ValueError('자동 선택할 내레이션 목소리를 확인하세요.')
+                policy['narrator_choices'] = dict(narrator_choices)
             if not narration_enabled:
                 policy['narration_enabled'] = False
             if reference_analysis_enabled:
@@ -271,6 +281,9 @@ class Scheduler:
                 policy['image_first_video_model'] = checked_video_settings(image_first_video_settings)['video_model']
             if audio_first_enabled:
                 policy['audio_first_enabled'] = True
+                if image_first_enabled and allow_video_extension is True:
+                    from newsflow.trend.seedance_extend import MODEL
+                    policy['continuation_video_model'] = MODEL
             if creative_candidates_enabled:
                 policy['creative_candidates_enabled'] = True
             if independent_review_enabled:
@@ -576,6 +589,21 @@ class Scheduler:
                 row = session.get(ScheduledRun, run_id)
                 row.status, row.message = "interrupted", "예약 작업 결과를 확인하세요. 자동 재요청하지 않습니다."
                 row.revision += 1
+        finally:
+            if self.stop.is_set():
+                # The scoped provider refuses operations during shutdown. Preserve this
+                # distinction from a user cancellation or an actual generation failure.
+                from .content_workflow import stages_for
+                with self._transaction() as session:
+                    row = session.get(ScheduledRun, run_id)
+                    flow = (row.options or {}).get('content_workflow') or {}
+                    stage = flow.get('stage')
+                    if (row.status in {'running','failed','interrupted'} and flow.get('mode') == 'trend_shorts'
+                            and flow.get('state') == 'ready' and type(stage) is int
+                            and 0 <= stage < len(stages_for(flow)) and stages_for(flow)[stage] == 'wait_video'):
+                        row.status = 'interrupted'
+                        row.message = '앱 종료로 장면 제작을 일시 중지했습니다.'
+                        row.updated_at, row.revision = self.clock(), row.revision + 1
 
     @staticmethod
     def _options(raw: dict) -> dict:
@@ -617,10 +645,54 @@ class Scheduler:
                 row.status = "running"  # reconciled from durable work, never called successful here
         self._reconcile()
 
+    def _restore_scene_runs(self):
+        from .content_runner import accepted_scene, restart_scene_checkpoint
+        from .content_workflow import validate_authorization, WorkflowError
+        with self.sessions() as session:
+            candidates = list(session.scalars(select(ScheduledRun.id).where(
+                ScheduledRun.status.in_(('running', 'dispatching', 'interrupted')),
+                ScheduledRun.options['content_workflow']['mode'].as_string() == 'trend_shorts')))
+        for run_id in candidates:
+            with self.sessions() as session:
+                row = session.get(ScheduledRun, run_id)
+                if not row or row.options.get('history_hidden'):
+                    continue
+                revision = row.revision
+                flow = row.options['content_workflow']
+                if row.status == 'interrupted' and row.message not in {
+                        '앱 종료로 장면 제작을 일시 중지했습니다.',
+                        '장면 복구 중 저장 파일 또는 공급사 접수 기록을 확인하지 못했습니다.'} and not (
+                        row.message == '영상·음성 합성 단계: 요청 결과를 확인해 주세요. 자동 재요청하지 않습니다.'
+                        and accepted_scene(session, row, flow)):
+                    continue
+                try:
+                    validate_authorization(session.get(ProductionSchedule, row.schedule_id), row)
+                except WorkflowError:
+                    continue
+                try:
+                    checkpoint = restart_scene_checkpoint(session, row, self._scene_directory)
+                except (ValueError, KeyError, IndexError, TypeError, AttributeError, OSError):
+                    checkpoint = None
+                    message = '장면 복구 중 저장 파일 또는 공급사 접수 기록을 확인하지 못했습니다.'
+                else:
+                    if checkpoint is None:
+                        continue
+                    message = '저장된 장면을 확인했습니다. 이어서 제작합니다.'
+            with self._transaction() as session:
+                row = session.get(ScheduledRun, run_id)
+                if row.revision != revision or row.status not in {'running','dispatching','interrupted'}:
+                    continue
+                row.options = {**row.options, 'scene_restart': checkpoint}
+                row.status = 'running' if checkpoint else 'interrupted'
+                row.message, row.updated_at, row.revision = message, self.clock(), revision + 1
+
     def tick(self) -> None:
         if self.stop.is_set():
             return
         with self._exclusive():
+            if self._check_restart and self.content_factory is not None:
+                self._restore_scene_runs()
+                self._check_restart = False
             self._reconcile()
             now = self.clock()
             with self.sessions() as session:
@@ -757,7 +829,10 @@ class Scheduler:
             except (AttributeError, TypeError, IndexError, KeyError, ValueError) as exc:
                 raise ScheduleError('장면 복구 정보를 확인할 수 없습니다.' if not isinstance(exc, ValueError) else str(exc)) from None
 
-    def retry(self, run_id: str, revision: int) -> None:
+    def retry(self, run_id: str, revision: int, *, editorial_brief=None, opening_layout_only=False, landmark=None, retake_only=False) -> None:
+        if editorial_brief is not None:
+            from newsflow.trend.editorial_recovery import EditorialBrief
+            editorial_brief = EditorialBrief.model_validate(editorial_brief).model_dump()
         with self._exclusive():
             self._reconcile()
             with self._transaction() as session:
@@ -769,11 +844,42 @@ class Scheduler:
                 if schedule.status == "removed":
                     raise ScheduleError("해제한 예약은 다시 실행할 수 없습니다.")
                 flow = (row.options or {}).get('content_workflow')
+                if opening_layout_only and (row.status != 'interrupted' or not isinstance(flow,dict)
+                                            or flow.get('mode') != 'trend_shorts'):
+                    raise ScheduleError('첫 장면 복구 조건이 변경됐습니다.')
+                if editorial_brief is not None and not (
+                        isinstance(flow, dict) and flow.get('mode') == 'trend_shorts'
+                        and row.status == 'failed' and flow.get('state') == 'authoring_failed'):
+                    raise ScheduleError('촬영 전 대본 검사가 중단된 트렌드 쇼츠만 주제를 수정할 수 있습니다.')
                 if isinstance(flow, dict) and flow.get('mode') == 'trend_shorts':
                     from .content_workflow import amount, stages_for, validate_authorization
                     try:
                         policy = validate_authorization(schedule, row)
+                        if retake_only:
+                            from newsflow.trend.opening_layout import funded_result_repair
+                            if not funded_result_repair(session,row,policy):
+                                raise ScheduleError('촬영 결과 또는 남은 견적이 변경됐습니다.')
+                            row.status='dispatching'
+                            row.message='완료한 장면을 보존하고 검수에서 확인된 장면을 교정합니다.'
+                            row.updated_at,row.revision=self.clock(),row.revision+1
+                            return
+                        if landmark:
+                            from newsflow.trend.opening_layout import landmark_revision
+                            if not landmark_revision(session,row,policy,**landmark):
+                                raise ScheduleError('촬영 전 연출 수정 조건이 변경됐습니다.')
+                            row.status = 'dispatching'
+                            row.message = '수정된 동선과 소품 위치로 촬영 전 검사를 진행합니다.'
+                            row.updated_at, row.revision = self.clock(), row.revision + 1
+                            return
                         if row.status == 'interrupted':
+                            from newsflow.trend.opening_layout import recover_opening
+                            if recover_opening(session,row,policy):
+                                row.status = 'dispatching'
+                                row.message = '첫 이미지 배치에 맞춰 남은 장면의 동선을 다시 확인합니다.'
+                                row.updated_at, row.revision = self.clock(), row.revision + 1
+                                return
+                            if opening_layout_only:
+                                raise ScheduleError('장면 기록 또는 남은 견적이 변경됐습니다.')
                             from .content_runner import accepted_scene
                             if accepted_scene(session, row, flow):
                                 row.status = 'dispatching'
@@ -867,6 +973,8 @@ class Scheduler:
                         eligible = False
                     if not eligible:
                         raise ScheduleError('이전 요청의 최종 결과와 재개 가능한 분석 기록을 먼저 확인하세요.')
+                    if editorial_brief is not None and not review_response_resume:
+                        raise ScheduleError('완료된 원본 분석과 실패가 확인된 대본 검사 기록이 필요합니다.')
                     restart_id = uuid5(UUID(run_id), 'new-ideas-v1' if ideas_resume else 'new-candidates-v1' if candidate_resume else 'new-original-story-v1').hex
                     if session.get(ScheduledRun, restart_id):
                         raise ScheduleError('이 작업에서 새 대본 제작을 이미 요청했습니다. 새 실행 기록을 확인하세요.')
@@ -887,11 +995,19 @@ class Scheduler:
                     replacement.pop('request_id', None)
                     replacement.pop('failure', None)
                     replacement.pop('pending_repair', None)
+                    if editorial_brief is not None:
+                        # Keep the original run intact and carry its entire cost exposure.
+                        replacement['editorial_brief'] = editorial_brief
+                        replacement['artifacts'].pop('candidate_drafts', None)
+                        replacement['artifacts'].pop('candidate_review', None)
+                        replacement['stage'] = stages_for(replacement).index('candidate_drafts')
+                        replacement.pop('authoring_repairs', None)
                     session.add(ScheduledRun(id=restart_id, schedule_id=row.schedule_id,
                         scheduled_for=self.clock(), job_id=restart_id,
                         options={'content_authorization': deepcopy(policy), 'content_workflow': replacement,
                                  'recovered_from': row.id}, status='dispatching',
-                        message='기존 분석과 대본 후보를 활용해 제작을 계속합니다.', revision=1))
+                        message=('원본 분석을 유지하고 수정한 주제로 대본을 만듭니다.' if editorial_brief else
+                                 '기존 분석과 대본 후보를 활용해 제작을 계속합니다.'), revision=1))
                     return
                 job = session.get(AutopilotJob, row.job_id)
                 job_revision = job.revision if job else None

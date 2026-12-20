@@ -46,6 +46,7 @@ auth.json
 *.wav
 *.mp4
 *.onnx
+!src/newsflow/video/news-objects.onnx
 *.safetensors
 *.pem
 *.key

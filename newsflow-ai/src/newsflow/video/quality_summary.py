@@ -8,7 +8,7 @@ def summarize(metadata):
     issues = []
     if metadata.get('playable') is not True:
         issues.append('영상 파일 검증 결과를 확인할 수 없습니다.')
-    duration, target = metadata.get('duration'), metadata.get('target_duration')
+    duration, target = metadata.get('duration'), (metadata.get('expected_duration') if metadata.get('timing_mode') == 'news_narration' else metadata.get('target_duration'))
     if (type(duration) in (int, float) and type(target) in (int, float)
             and math.isfinite(duration) and math.isfinite(target) and target > 0
             and abs(duration - target) > max(2.0, target * .1)):
@@ -29,8 +29,16 @@ def summarize(metadata):
             issues.append('소리 검사 미완료 장면: ' + ', '.join(map(str, unavailable)) + '번.')
         if dialogue:
             issues.append('대사와 자막 일치 여부 미확인: ' + ', '.join(map(str, dialogue)) + '번.')
+    visual = metadata.get("news_visual_review")
+    if isinstance(visual, dict):
+        issues.extend(visual.get("unresolved", []))
     shortform = metadata.get('shortform') or {}
     timings = metadata.get('scene_timings')
+    for i,row in enumerate(timings or [],1):
+        review = row.get("name_review") if isinstance(row, dict) else None
+        if review and review.get("status") in ("unavailable","review"):
+            names = ", ".join(review.get("unconfirmed") or review["names"])
+            issues.append(f"{i}번 고유명사 발음 확인 필요 · {names}")
     if isinstance(shortform, dict) and shortform.get('captions'):
         if not isinstance(timings, list) or not timings:
             issues.append('자막 타이밍 기록을 확인할 수 없습니다.')
@@ -56,4 +64,4 @@ def summarize(metadata):
                     issues.append('장면별 자막 타이밍을 확인할 수 없습니다.')
                     break
     return {'status': 'check' if issues else 'passed', 'issues': issues,
-            'scope': 'file_duration_audio_signal_caption_timing_only'}
+            'scope': 'file_timing_news_title_and_clock_samples' if visual else 'file_duration_audio_signal_caption_timing_only'}

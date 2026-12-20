@@ -61,7 +61,7 @@ class FeedBudget(FeedCosts):
                            'promptHash':fingerprint(prompt)})
         if not bounds:raise PublishingError('생성 대기 이미지가 없습니다.')
         q={'basis':'app_budget_estimate','pricingVersion':rates.VERSION,'providerChargeCap':False,
-           'binding':binding(row),'accountScope':scope,'expiresAt':min(self.clock()+3600,rates.VALID_UNTIL),
+           'binding':binding(row),'accountScope':scope,'expiresAt':self.clock()+3600,
            'currency':'USD','bounds':bounds}
         q['hash']=fingerprint(q)
         return {'quote':q,'reservations':deepcopy(row.options.get('costs',{}).get('reservations',[]))}

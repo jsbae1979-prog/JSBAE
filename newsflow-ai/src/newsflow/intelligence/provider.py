@@ -424,7 +424,11 @@ SCRIPT_INSTRUCTION_V2 = (
     'violence, harm to children, disasters, crime and partisan politics raise it). If evidence.analysis_result '
     'contains recommended_angle, use it as a starting point but re-check it against the supplied material. '
     'scenes is a list of objects: seconds (integer), role (one of fact, meaning, action, next), narration, '
-    'caption, material. hook = one sentence that opens with a question or a common misconception so the viewer '
+    'caption, material. For each narration choose voice_focus (exact contiguous short phrase containing the '
+    'decisive action, change, negation or contrast) and voice_link (exact connecting predicate to say lightly). '
+    'Use empty strings where there is no meaningful emphasis or connection. Never speak the directions. '
+    'In analysis.topic_terms give 3-5 specific names, places, events or topic terms taken verbatim from '
+    'the selected article or verified summary for publishing hashtags. hook = one sentence that opens with a question or a common misconception so the viewer '
     'stops scrolling; never a plain restatement of the headline. Scene roles: fact = what happened (all fact '
     'narration together is at most two sentences); meaning = why it matters to the viewer, correcting the '
     'misconception, background only as needed; action = analysis.viewer_action; next = analysis.next_event, '
@@ -519,7 +523,8 @@ def prompt_instruction(kind, evidence=None, *, version=None):
     selected = prompt_version(evidence, selected=version)
     if kind == "analysis":
         return ANALYSIS_INSTRUCTION_V2 if selected == "v2" else ANALYSIS_INSTRUCTION_V1
-    return SCRIPT_INSTRUCTION_V2 if selected == "v2" else SCRIPT_INSTRUCTION_V1
+    from .news_spoken_style import NEWS_SPOKEN_STYLE
+    return SCRIPT_INSTRUCTION_V2 + " " + NEWS_SPOKEN_STYLE if selected == "v2" else SCRIPT_INSTRUCTION_V1
 
 
 def prompt_options(options, kind, version):
@@ -554,6 +559,10 @@ class OpenAIProvider:
         self.last_usage: dict | None = None
         self.last_elapsed_ms = 0
         self.last_retried = False
+
+    def review_article(self, payload, options):
+        from .news_source_review import INSTRUCTION
+        return self.request(INSTRUCTION, payload, options)
 
     def complete(self, evidence: dict, duration: int, options: Options) -> dict:
         version = prompt_version(evidence)

@@ -48,6 +48,27 @@ def arguments(env, cohort):
             "privacy": "private", "made_for_kids": False, "instagram_public_consent": True}
 
 
+def test_two_youtube_reviews_pin_separate_channels_across_schedule_and_upload(environment):
+    from datetime import timedelta
+    from newsflow.db.models import PublishSchedule, utcnow
+    from newsflow.publishing.calendar import PublishingCalendar
+    env = environment
+    second = env.service.local.add_account("youtube","둘째 채널","youtube_channel")
+    first_review = save(env,accounts={"youtube":env.accounts["youtube"]})
+    second_review = save(env,accounts={"youtube":second})
+    assert first_review != second_review
+    assert env.service.get(second_review)["targets"][0]["account_id"] == second
+    calendar=PublishingCalendar(env.sessions,env.service)
+    saved=calendar.save(second_review,utcnow()+timedelta(minutes=10))
+    with env.sessions() as session:
+        assert session.get(PublishSchedule,saved).cohort_id == second_review
+    with pytest.raises(ConflictError):
+        env.service.execute(second_review,**arguments(env,first_review))
+    assert not env.yt_connections.calls
+    assert env.service.execute(second_review,**arguments(env,second_review))["results"][0]["status"] == "complete"
+    assert env.yt_connections.calls == [second] and len(env.yt_adapter.calls) == 1
+
+
 def test_one_review_dispatches_both_existing_services_and_preserves_independent_results(environment):
     env = environment
     cohort = save(env)
@@ -66,6 +87,32 @@ def test_one_review_dispatches_both_existing_services_and_preserves_independent_
         assert {job.platform for job in jobs} == {"youtube", "instagram"}
         evidence = list(session.scalars(select(PublishEvidence)))
         assert all("nf-synthetic-never-sent" not in str(item.payload) for item in evidence)
+
+
+def test_expired_before_upload_can_resume_only_on_explicit_approved_click(environment, monkeypatch):
+    from newsflow.db.models import OAuthConnection, PlatformAccount
+    from newsflow.oauth.youtube import MODE, YouTubeConnectionError
+
+    env = environment
+    account_id = env.accounts["youtube"]
+    cohort = save(env, accounts={"youtube": account_id})
+    def expired(*args, **kwargs):
+        raise YouTubeConnectionError("expired")
+    with monkeypatch.context() as patch:
+        patch.setattr(env.yt_connections, "access_for_upload", expired)
+        result = env.service.execute(cohort, **arguments(env, cohort))
+    assert not result["can_execute"] and "만료" in result["targets"][0]["message"]
+    assert not env.yt_adapter.calls
+    with env.sessions.begin() as session:
+        session.get(PlatformAccount, account_id).api_ready = True
+        session.add(OAuthConnection(account_id=account_id, mode=MODE, status="connected"))
+    assert env.service.get(cohort)["can_execute"] and not env.yt_adapter.calls
+    with pytest.raises(PublishingError):
+        env.service.execute(cohort, **{**arguments(env, cohort), "privacy": "public"})
+    assert not env.yt_adapter.calls
+    env.service.execute(cohort, **arguments(env, cohort))
+    env.service.execute(cohort, **arguments(env, cohort))
+    assert len(env.yt_adapter.calls) == 1
 
 
 @pytest.mark.parametrize("missing", ["consent", "approval_token", "made_for_kids", "instagram_public_consent"])

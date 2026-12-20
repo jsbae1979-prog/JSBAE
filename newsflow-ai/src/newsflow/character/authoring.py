@@ -292,7 +292,7 @@ def wire_schema(schema, provider):
     return convert(document)
 
 
-def image_derivative(raw, *, reference_sheet=False, byte_limit=26000):
+def image_derivative(raw, *, reference_sheet=False, byte_limit=26000, studio_review=False):
     """Small metadata-free vision derivative; never modify the user's original."""
     if not isinstance(raw, bytes) or not 1 <= len(raw) <= 10*1024*1024: raise CharacterError('reference')
     try:
@@ -301,7 +301,7 @@ def image_derivative(raw, *, reference_sheet=False, byte_limit=26000):
                 raise ValueError
             source.load()
             image = ImageOps.exif_transpose(source).convert('RGB')
-            sizes = (896, 672, 512, 384) if reference_sheet else (512,)
+            sizes = (1568, 1344, 1152, 896) if studio_review else ((896, 672, 512, 384) if reference_sheet else (512,))
             for size in sizes:
                 image.thumbnail((size,size))
                 for quality in (80,65,50,35):
@@ -314,6 +314,9 @@ def image_derivative(raw, *, reference_sheet=False, byte_limit=26000):
             if len(output.getvalue()) <= byte_limit: return output.getvalue()
     except (OSError, ValueError, Image.DecompressionBombError): pass
     raise CharacterError('reference')
+
+
+STUDIO_DIRECTOR_WIRE_VERSION = 'prompt-json-v2'
 
 
 def request_body(instruction, payload, schema, options, provider, image_bytes=None):
@@ -330,6 +333,82 @@ def request_body(instruction, payload, schema, options, provider, image_bytes=No
         body = {'model':options.model,'max_tokens':options.max_tokens,'temperature':options.temperature,
                 'system':instruction,'messages':[{'role':'user','content':content}],
                 'output_config':{'format':{'type':'json_schema','schema':shape}}}
+        from .studio_director import OUTPUT_TOKENS, SceneReview, StudioPlan
+        from .studio_production_mode import AutonomousStory, StoryboardStory
+        if schema in (AutonomousStory, StoryboardStory):
+            # The cast and voice grammar also exceeds structured-output limits here.
+            del body['output_config']
+            if options.max_tokens > OUTPUT_TOKENS:
+                body['stream'] = True
+            body['system'] = instruction + '\nFollow this JSON schema. Resolve $refs from $defs.\n' + json.dumps(
+                shape,ensure_ascii=False,separators=(',',':'))
+        if schema is SceneReview:
+            # Optional field combinations multiply the structured-output grammar.
+            # Keep the same validators and nullable references, in a fixed order.
+            for obj in (shape, *shape.get('$defs', {}).values()):
+                if obj.get('type') == 'object':
+                    obj['required'] = list(obj['properties'])
+            body['system'] += (
+                '\nReturn every verdict field. Use null for inapplicable objects, [] for absent '
+                'observations or frame numbers, and "" for unused instructions, reasons and comic_cues. '
+                'Do not invent observations. Use uncertain for unknown mouth visibility, false for '
+                'unconfirmed flags and none for an inapplicable edge.'
+            )
+        if schema is StudioPlan:
+            # The full cast/scene/voice contract exceeds the provider's grammar
+            # complexity budget. Keep its structure in the prompt and validate
+            # the received object against StudioPlan on the same response path.
+            del body['output_config']
+            if options.max_tokens > OUTPUT_TOKENS:
+                body['stream'] = True
+            from .studio_story_direction import story_wire_fields
+            story_wire_fields(shape, payload.get('story_direction_version') == 1,
+                              payload.get('script_evidence_version') == 1)
+            clip = shape['$defs']['Scene']
+            if payload.get('directing_style'):
+                shape['required'].append('resolved_directing_style')
+                style = shape['properties']['resolved_directing_style']
+                if 'anyOf' in style:
+                    shape['properties']['resolved_directing_style'] = next(s for s in style['anyOf'] if s.get('type') != 'null')
+            else:
+                shape['properties'].pop('resolved_directing_style', None)
+            shot = shape['$defs']['Shot']
+            if payload.get('directing_style') and payload.get('film_capabilities',{}).get('timed_shots_in_prompt'):
+                opening = clip['properties']['opening_characters']
+                clip['properties']['opening_characters'] = next(v for v in opening['anyOf'] if v.get('type')=='array')
+                clip['required'].append('opening_characters')
+                if 'shots' not in clip['required']:
+                    clip['required'].append('shots')
+                shot['properties']['seconds'] = {'type':'integer'}
+                shot['required'].extend(['seconds','direction'])
+            else:
+                clip['properties'].pop('opening_characters',None)
+                for field in ('seconds','direction','music'):
+                    shot['properties'].pop(field,None)
+            if payload.get('performance_version') != 1:
+                del clip['properties']['acting']
+                for name in ('ActingBeat','EraLook'):
+                    del shape['$defs'][name]
+            if payload.get('staging_version') == 1:
+                clip['properties']['staging'] = {'$ref':'#/$defs/Staging'}
+                clip['required'].append('staging')
+            else:
+                del clip['properties']['staging']
+                del shape['$defs']['Staging']
+            if payload.get('publishing_copy_version') == 1:
+                shape['properties']['publishing_copy'] = {'$ref':'#/$defs/AuthoredCopy'}
+                shape['required'].append('publishing_copy')
+            else:
+                del shape['properties']['publishing_copy']
+                del shape['$defs']['AuthoredCopy']
+            if not payload.get('new_character_description'):
+                del shape['$defs']['CastMember']['properties']['description_excerpt']
+            body['system'] = instruction + (
+                '\nReturn one JSON object, without prose or Markdown. Follow this JSON Schema. '
+                'Keep each description concise. Omit unused optional fields; preserve required story beats, '
+                'timing, audible lines, action and continuity. Avoid repeating story summaries in clip directions. '
+                'Resolve $refs from $defs; do not output the schema itself.\n'
+            ) + json.dumps(shape, ensure_ascii=False, separators=(',', ':'))
         from .episode_story import EpisodeScript
         if schema is EpisodeScript:
             body['stream'] = True
@@ -340,27 +419,50 @@ def request_body(instruction, payload, schema, options, provider, image_bytes=No
                 'input':[{'role':'user','content':content}],'max_output_tokens':options.max_tokens,
                 'temperature':options.temperature,
                 'text':{'format':{'type':'json_schema','name':'character_authoring','strict':True,'schema':shape}}}
+    wire_limit = MAX_REQUEST_BYTES
     if image_bytes is not None:
         from newsflow.trend.reference_analysis import ReferenceAnalysis
         from newsflow.trend.generated_visual_review import VisualReview
+        from newsflow.trend.scene_inspection import Verdict, OpeningReview
         summary = payload.get('visual_summary')
-        sheet = schema is VisualReview or (schema is ReferenceAnalysis and isinstance(summary, dict)
+        from .studio_director import SceneReview
+        from .studio_image_review import StillVerdict
+        scene_review = schema in (VisualReview, Verdict, SceneReview, StillVerdict) or issubclass(schema, OpeningReview)
+        sheet = scene_review or (schema is ReferenceAnalysis and isinstance(summary, dict)
                                            and 'timestamps_seconds' in summary)
         # Allocate the free wire bytes to the generated-frame sheet, including base64 overhead.
         used = len(json.dumps(body, ensure_ascii=False, separators=(',', ':')).encode('utf-8'))
-        available = (MAX_REQUEST_BYTES - used) // 4 * 3
+        studio_review = schema in (SceneReview, StillVerdict) and provider == "claude_api"
+        if studio_review:
+            from newsflow.intelligence.api_providers import MAX_CURATION_REQUEST_BYTES
+            wire_limit = MAX_CURATION_REQUEST_BYTES
+        available = (wire_limit - used) // 4 * 3
         if available <= 0:
             raise CharacterError('provider')
-        limit = min(available, 40000 if schema is VisualReview else 26000)
-        derivative = image_derivative(image_bytes, reference_sheet=sheet, byte_limit=limit)
+        limit = available if studio_review else min(available, 40000 if scene_review else 26000)
+        derivative = image_derivative(image_bytes, reference_sheet=sheet, byte_limit=limit, studio_review=studio_review)
         encoded = base64.b64encode(derivative).decode('ascii')
         if provider == 'claude_api':
             content[1]['source']['data'] = encoded
         else:
             content[1]['image_url'] += encoded
-    if len(json.dumps(body,ensure_ascii=False,separators=(',',':')).encode('utf-8')) > MAX_REQUEST_BYTES:
-        raise CharacterError('provider')
-    return body
+    def wire_bytes():
+        return len(json.dumps(body,ensure_ascii=False,separators=(',',':')).encode('utf-8'))
+    if wire_bytes() <= wire_limit:
+        return body
+    if provider == 'claude_api' and image_bytes is None:
+        from .studio_director import PlanFieldRepair
+        from .studio_script_audit import Audit
+        from newsflow.intelligence.api_providers import StudioTextRequest, studio_text_ceiling
+        if schema in (StudioPlan, AutonomousStory, StoryboardStory, PlanFieldRepair, Audit):
+            # Repack the filtered message without removing cast, props or dialogue.
+            body['messages'][0]['content'] = json.dumps(json.loads(data),ensure_ascii=False,separators=(',',':'))
+            measured = wire_bytes()
+            if measured <= wire_limit:
+                return body
+            if measured <= studio_text_ceiling(options.model, options.max_tokens):
+                return StudioTextRequest(body, measured)
+    raise CharacterError('provider')
 
 
 def response_object(document, provider):
@@ -416,6 +518,7 @@ def _serialized_transport(method):
 
 class AuthoringAI:
     last_usage = _CallerReceipt()
+    last_director_reply = _CallerReceipt()
     last_candidate = _CallerReceipt()
     last_failure = _CallerReceipt()
     response_received = _CallerReceipt(False)
@@ -437,6 +540,7 @@ class AuthoringAI:
     @_serialized_transport
     def generate(self, instruction, payload, schema, options, *, provider, request_id, consent=False,
                  image_bytes=None, kind='script', max_reserved_usd=None, story_review=None, cost_review=None):
+        self.last_director_reply = None
         self.last_usage = self.last_candidate = self.last_failure = None
         self.response_received = False
         self.last_reservation = None
@@ -452,8 +556,16 @@ class AuthoringAI:
             except (InvalidOperation, ValueError, TypeError): raise CharacterError('budget') from None
         store = self.keys.get(provider)
         adapter = self.providers.get(provider)
-        if store is None or adapter is None or not store.status().get('configured'): raise CharacterError('provider')
+        if store is None or adapter is None or not store.status().get('configured'):
+            self.last_failure['reason'] = 'authentication_required'
+            raise CharacterError('provider')
+        self.last_failure['reason'] = 'request_shape'
         body = request_body(instruction,payload,schema,options,provider,image_bytes)
+        extended = {}
+        if kind == 'script' and hasattr(body, 'input_bound'):
+            if cost_review is not None or story_review is not None or not callable(getattr(self.budget,'reserve_character',None)):
+                raise CharacterError('budget')
+            extended['studio_input_bytes'] = body.input_bound
         self.last_usage = self.last_candidate = self.last_failure = None
         self.response_received = False
         self.last_reservation = None
@@ -478,7 +590,7 @@ class AuthoringAI:
                 from .request_scope import operation_for
                 operation = operation_for(kind=kind, instruction=instruction, payload=payload,
                     model=options.model, request_id=request_id, image_bytes=image_bytes)
-                reservation = self.budget.reserve_character(operation=operation,
+                reservation = self.budget.reserve_character(operation=operation, **extended,
                     provider=provider,request_id=request_id,kind=kind,
                     model=options.model,max_output_tokens=options.max_tokens,key_store=store)
             else:
@@ -512,6 +624,22 @@ class AuthoringAI:
             self.response_received = isinstance(document,dict)
             self.last_usage = adapter.last_usage
             phase = 'response'
+            from .studio_director import PlanFieldRepair, StudioPlan, director_reply
+            from .studio_library_translation import LibraryEnglish
+            from .studio_script_audit import Audit
+            from .studio_production_mode import AutonomousStory, StoryboardStory
+            if schema in (StudioPlan, AutonomousStory, StoryboardStory, PlanFieldRepair, LibraryEnglish, Audit) and provider == 'claude_api' and self.response_received:
+                self.last_director_reply = director_reply(document)
+                if self.last_director_reply is not None:
+                    from .studio_director_archive import on_reply
+                    if record := on_reply.get():
+                        record(self.last_director_reply)
+                    # Some Messages responses split a single JSON document into
+                    # consecutive text blocks. Still require exactly one object.
+                    document = self.last_director_reply
+                    if schema in (StudioPlan, AutonomousStory, StoryboardStory):
+                        from .studio_director import director_document
+                        document = director_document(document)
             candidate = response_object(document, provider)
             self.last_candidate = candidate
             phase = 'schema'

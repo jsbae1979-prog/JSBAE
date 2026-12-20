@@ -37,7 +37,8 @@ class ClipStore:
         return path
 
 
-def probe_clip(path: Path, ffprobe: Path | None = None, *, min_seconds: float = 0.5) -> dict:
+def probe_clip(path: Path, ffprobe: Path | None = None, *, min_seconds: float = 0.5,
+               max_seconds: float = 120) -> dict:
     """Validate container, codec, size and duration; returns safe metadata for the evidence."""
     try:
         binary = FFmpegAdapter.executable("ffprobe", ffprobe)
@@ -64,7 +65,7 @@ def probe_clip(path: Path, ffprobe: Path | None = None, *, min_seconds: float = 
         width, height = int(video["width"]), int(video["height"])
         if (
             format_name not in FORMATS or video.get("codec_name") not in VIDEO_CODECS
-            or not math.isfinite(duration) or not min_seconds <= duration <= 120
+            or not math.isfinite(duration) or not min_seconds <= duration <= max_seconds
             or not (128 <= width <= 4096 and 128 <= height <= 4096)
         ):
             raise ValueError

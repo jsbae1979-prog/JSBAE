@@ -140,7 +140,7 @@ class YouTubeMetadata:
             if video_id not in entries:
                 continue
             row, channel_id = entries[video_id]
-            if explicit_promotion(title=row.title, description=row.description,
+            if explicit_promotion(title=row.title, description=row.description, channel=row.channel,
                                   channel_description=channel_descriptions.get(channel_id, '')):
                 continue
             subscribers = counts.get(channel_id)

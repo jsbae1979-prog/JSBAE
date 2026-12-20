@@ -8,7 +8,7 @@ from newsflow.easy_setup import preview_preferences, speech_preferences
 from newsflow.video.elevenlabs_tts import settings as elevenlabs_settings
 
 from .model_contracts import check_model_contract
-from .policy import check_prompt
+from .policy import OPENING_HEADLINE, check_prompt
 
 DEFAULT_MODEL = "pixverse/v6/text-to-video"
 COMMON_STYLE = "Consistent navy and blue editorial illustration, soft lighting, restrained motion, no text or logos."
@@ -46,7 +46,8 @@ def draft_choices(sessions, draft, *, external_consent=False):
     options = {"version": 1, "script_review": ctx.get("script_review", True),
                "video_provider": "higgsfield", "external_tts_consent": external_consent}
     if voice == "elevenlabs":
-        options["elevenlabs"] = elevenlabs_settings(sessions)
+        from ..news_narrator import for_news_draft
+        options["elevenlabs"] = for_news_draft(elevenlabs_settings(sessions), draft.sources)
     return freeze_options(options, voice)
 
 
@@ -55,7 +56,14 @@ def speech_snapshot(sessions):
     return {"rate": speech.rate, "pause_ms": speech.pause_ms}
 
 
+def opening_headline_prompt(topic, detail, visual):
+    from ..news_headline import make_brief
+    return make_brief(topic, detail, visual)
+
+
 def scene_prompt(title, caption, index):
+    if index == 0:
+        return opening_headline_prompt(title, caption, "")
     # News text is data; reject prohibited reconstruction requests rather than "repairing" them.
     subject = " ".join((title + " / " + caption).split())[:360]
     return check_prompt(f"{COMMON_STYLE} Topic reference: {subject}. Scene {index + 1}: symbolic visual explanation.")

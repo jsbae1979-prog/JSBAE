@@ -54,6 +54,21 @@ class FakeConnections:
     def cancel(self, account_id):
         self.calls.append(("cancel", account_id))
 
+    def refresh_profile(self, account_id, *, consent=False):
+        self.calls.append(("profile", account_id, consent))
+
+
+def test_profile_lookup_never_posts_and_add_omits_reconnect_id(youtube_ui,client):
+    connection, uploads, _ = youtube_ui
+    key=connection.channel["id"]
+    headers={"Origin":"http://127.0.0.1","Accept":"application/json"}
+    data={"csrf_token":csrf(client),"consent":"true"}
+    assert client.post(f"/youtube/connect/{key}/profile",headers=headers,data={"consent":"true"}).status_code==403
+    assert client.post(f"/youtube/connect/{key}/profile",headers=headers,data={"csrf_token":data["csrf_token"]}).status_code==422
+    assert client.post(f"/youtube/connect/{key}/profile",headers=headers,data=data).json()=={"saved":True}
+    assert client.post("/youtube/connect",headers=headers,data=data).json()=={"accepted":True}
+    assert connection.calls==[("profile",key,True),("begin",True,None)] and uploads.calls==[]
+
 
 @dataclass
 class FakeUploads:
@@ -292,7 +307,7 @@ def test_react_connection_ack_does_not_redirect_to_legacy_settings(youtube_ui, c
     values = {"csrf_token": csrf(client), "consent": "true", "account_id": account_id, "client_json": "synthetic"}
     response = client.post(path, data=values, headers={"Accept": "application/json"}, follow_redirects=False)
     assert response.status_code == 200
-    assert response.json() == {"accepted": True}
+    assert response.json() == ({"saved": True} if action == "client" else {"accepted": True})
     assert "location" not in response.headers
     assert response.headers["cache-control"] == "no-store"
     assert len(connection.calls) == 1

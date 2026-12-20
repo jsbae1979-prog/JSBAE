@@ -123,6 +123,11 @@ def test_refresh_dedup_durable_signals_source_states_and_no_inference(client, ap
 
 
 class CuratorResponse(FakeAPIProvider):
+    def review_article(self, payload, options):
+        self.calls.append("source_review")
+        return {"checks":[{"key":key,"supported":True,"sentence_ids":[next(iter(payload["sentences"]))],"replacement":""}
+                          for key in payload["fields"]]}
+
     def __init__(self, mode):
         super().__init__(mode)
         self.payloads = []
@@ -190,6 +195,15 @@ def prepared(client, app, fake, request, monkeypatch):
                                   api_providers={mode: adapter}, api_budget=FakeAPIBudgetService(app.state.sessions))
     monkeypatch.setattr("newsflow.gui.curation_routes.service", lambda _: service)
     ids = sorted(a.id for a in Curator(app.state.coordinator).context()["articles"])
+    def original_page(_adapter, url, timeout):
+        from newsflow.db.models import NewsArticle
+        with app.state.sessions() as session:
+            a = session.scalar(select(NewsArticle).where(NewsArticle.url == url))
+            assert a
+            return (f'<meta property="og:title" content="{a.title}"><article><p>{a.summary}</p>'
+                    '<p>연구 목표와 앞으로 확인해야 할 사항이 구분돼 있습니다. 현재까지 공개된 자료에는 실험 결과가 없으며 검증이 필요합니다. '
+                    '추가 확인을 거쳐 다음 연구 계획을 결정할 예정입니다.</p></article>').encode()
+    monkeypatch.setattr("newsflow.news.original_article.PublicRSSAdapter.fetch",original_page)
     return service, adapter, mode, options, ids
 
 
@@ -215,7 +229,7 @@ def test_fake_api_ranking_script_review_json_and_duplicate_post(client, app, pre
     response = client.post("/news/curation/generate", data=draft_data)
     assert response.status_code == 200, response.text
     assert client.post("/news/curation/generate", data=draft_data).status_code == 200
-    assert adapter.calls == ["analysis", "script"]
+    assert adapter.calls == ["analysis", "script", "source_review"]
     with app.state.sessions() as session:
         draft = session.scalar(select(ContentDraft))
         draft_id = draft.id
@@ -223,7 +237,8 @@ def test_fake_api_ranking_script_review_json_and_duplicate_post(client, app, pre
         assert len(draft.sources["articles"]) == 2 and draft.sources["curation_contract"]
         assert sum(s["seconds"] for s in draft.content["scenes"]) == duration
         reservations = list(session.scalars(select(APIRequestReservation)))
-        assert [r.kind for r in reservations] == ["analysis", "script"]
+        assert [r.kind for r in reservations] == ["analysis", "script", "script"]
+        assert draft.sources["original_review"]["checks"]["2.caption"]["length"] > 0
         assert all(r.bounds["search_calls"] == 0 and r.test_only for r in reservations)
     output = client.get(f"/news/curation/drafts/{draft_id}/script.json").json()
     assert set(output["script"]) == {"hook", "content", "ending"}

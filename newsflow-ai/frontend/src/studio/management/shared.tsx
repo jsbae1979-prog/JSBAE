@@ -29,6 +29,7 @@ export function useManagement(module: string) {
   useEffect(() => {
     let active = true;
     setExtraError("");
+    if (module === "library") return;
     Promise.all(
       ["/api/studio/workspace", "/api/studio/modules/publishing"].map(
         async (url) => {
@@ -277,7 +278,7 @@ export function Accounts({
               <PlatformIcon id={p.id} />
               {onConfigure && p.id === "facebook" ? "Facebook 페이지" : p.label}
             </h3>
-            {rows.length ? (
+            {onConfigure && p.id === "tiktok" ? <p>게시 초안만 지원</p> : rows.length ? (
               rows.map((a: Item) => (
                 <p key={a.id}>
                   <strong>{a.label || `계정 #${a.id}`}</strong>
@@ -289,15 +290,15 @@ export function Accounts({
             ) : (
               <p>{accounts ? "등록 계정 없음" : "계정 정보 미확인"}</p>
             )}
-            <Badge
+            {!(onConfigure && p.id === "tiktok") && <Badge
               value={
                 onConfigure && ["facebook", "instagram"].includes(p.id)
                   ? rows.some((a: Item) => a.state === "connected") ? "active" : "연결 필요"
                   : ["tiktok", "facebook"].includes(p.id) ? "blocked" : "review_required"
               }
-            />
-            {onConfigure ? (
-              <button type="button" aria-label={`${p.id} 계정 설정`} onClick={() => onConfigure(p.id)}>{p.id === "youtube" ? "YouTube 채널 연결" : "계정 설정"}</button>
+            />}
+            {onConfigure ? (p.id !== "tiktok" &&
+              <button type="button" aria-label={`${p.id} 계정 설정`} onClick={() => onConfigure(p.id)}>계정 설정</button>
             ) : (
               <Action c={c} id="publishing_account" context={{ platform: p.id }}>계정 설정</Action>
             )}

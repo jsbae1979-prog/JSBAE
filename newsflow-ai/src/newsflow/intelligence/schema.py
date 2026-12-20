@@ -30,6 +30,20 @@ def soft_enum(value, choices):
 
 class ScriptAnalysis(BaseModel):
     model_config = ConfigDict(extra='ignore')
+    topic_terms: list[str] = Field(default_factory=list)
+
+    @field_validator("topic_terms", mode="before")
+    @classmethod
+    def editorial_terms(cls, value):
+        return [v.strip() for v in value if isinstance(v, str) and 1 < len(v.strip()) <= 30][:5] if isinstance(value, list) else []
+
+    @model_serializer(mode="wrap")
+    def editorial_output(self, handler):
+        value = handler(self)
+        if not value.get("topic_terms"):
+            value.pop("topic_terms", None)
+        return value
+
     misconception: str = ''
     viewer_relevance: str = ''
     viewer_action: str = ''
@@ -53,6 +67,15 @@ class Scene(BaseModel):
     narration: str = Field(min_length=1, max_length=400)
     caption: str = Field(min_length=1, max_length=150)
     material: str = Field(min_length=1, max_length=200)
+    voice_focus: str = ""
+    voice_link: str = ""
+
+    @field_validator("voice_focus", "voice_link", mode="before")
+    @classmethod
+    def exact_phrase(cls, value, info):
+        narration = info.data.get("narration", "")
+        return value if isinstance(value, str) and 0 < len(value) <= 32 and narration.count(value) == 1 else ""
+
     role: Role | None = None
     review_notes: list[Annotated[str, Field(min_length=1, max_length=300)]] = Field(default_factory=list, max_length=5)
 
@@ -64,6 +87,9 @@ class Scene(BaseModel):
     @model_serializer(mode="wrap")
     def broadcast_compatible(self, handler):
         value = handler(self)
+        for key in ("voice_link", "voice_focus"):
+            if not value.get(key):
+                value.pop(key, None)
         if not value.get("review_notes"):
             value.pop("review_notes", None)
         if value.get('role') is None:

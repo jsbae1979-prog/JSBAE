@@ -52,7 +52,8 @@ def test_copy_reuses_saved_korean_story_and_png_without_claude_or_original_chang
     assert copied['reused_story']['source_job_id']==source
     assert copied['reused_story']['dialogue_source']=='story_inferred_audio'
     assert all('Scene context (unspoken):' in row['prompt'] for row in copied['prompts'])
-    assert all('Ambient sound effects only:' in row['prompt'] and 'No dialogue, no voices, no music.' in row['prompt'] for row in copied['prompts'])
+    assert all('Ambient sound effects:' in row['prompt'] and '감탄사' in row['prompt']
+               and 'No dialogue, narration or music.' in row['prompt'] for row in copied['prompts'])
     assert copied['reused_story']['source_plan_hash']==original['plan_hash']
     assert studio.writer.calls==0 and provider.calls==0 and provider.uploads==0
     assert sum((day_exposure(row,'2026-10-29') for row in s.listing()),Decimal(0))==Decimal('1.260')
@@ -157,9 +158,9 @@ def test_legacy_explicit_dialogue_is_preserved_in_copy_but_not_spoken_by_new_sce
     assert 'In-character Korean dialogue:' not in prompt and 'Speaker/acting direction' not in prompt
     assert not any(line in prompt for line in ('잠깐, 같이 가요.', '정말요?', '그럼 출발해요.'))
     assert 'Scene context (unspoken):' in prompt
-    assert 'No dialogue, no voices, no music.' in prompt
-    assert all('Ambient sound effects only:' in row['payload']['prompt']
-               and 'No dialogue, no voices, no music.' in row['payload']['prompt'] for row in quoted['scenes'])
+    assert 'no voices' not in prompt
+    assert all('Ambient sound effects:' in row['payload']['prompt'] and '감탄사' in row['payload']['prompt']
+               and 'No dialogue, narration or music.' in row['payload']['prompt'] for row in quoted['scenes'])
     assert files(s,source)==original and studio.writer.calls==0
     assert all(client.calls==0 for client in studio.clients.values())
 

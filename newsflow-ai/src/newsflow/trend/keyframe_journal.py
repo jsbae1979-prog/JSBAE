@@ -80,7 +80,7 @@ class KeyframeJournal:
             if row:
                 old = json.loads(row.value)
                 if old.get('plan_hash') != digest or old.get('selection_hash') != selection_digest or old.get('limit') != str(maximum) or [
-                    scene['reserve'] for scene in old['scenes']] != [str(cost) for cost in limits]:
+                    (scene.get('original') or scene)['reserve'] for scene in old['scenes']] != [str(cost) for cost in limits]:
                     raise ValueError('이미 기록된 다른 장면 작업입니다.')
                 return deepcopy(old)
             session.add(AppSetting(key=key, value=json.dumps(value, ensure_ascii=False)))
@@ -99,7 +99,8 @@ class KeyframeJournal:
     def transition(self, identifier, position, *, expected, state, fields=None):
         allowed = {('pending', 'claimed'), ('claimed', 'prepared'), ('claimed', 'failed'),
                    ('prepared', 'requesting'), ('prepared', 'failed'),
-                   ('requesting', 'success'), ('requesting', 'failed'), ('requesting', 'unknown')}
+                   ('requesting', 'success'), ('requesting', 'failed'), ('requesting', 'unknown'),
+                   ('unknown', 'success')}
         if (expected, state) not in allowed or type(position) is not int:
             raise ValueError('장면 작업 상태를 확인하세요.')
         fields = fields or {}
@@ -126,10 +127,14 @@ class KeyframeJournal:
             scene = journal['scenes'][position]
             if scene['state'] != expected:
                 raise ValueError('이미 처리했거나 결과를 확인해야 하는 장면입니다.')
+            if state == 'requesting' and scene.get('repair_prompt'):
+                from .scene_inspection import check_corrective_call_limit
+                check_corrective_call_limit(session,identifier,position,'image')
             if state == 'claimed':
                 if scene.get('image_role') not in {'start', 'destination'}:
                     raise ValueError('이어지는 장면은 앞 영상의 마지막 프레임을 사용합니다.')
-                scene['request_id'] = uuid5(UUID(identifier), f'image:{position}').hex
+                suffix = ':correction' if scene.get('repair_prompt') else ''
+                scene['request_id'] = uuid5(UUID(identifier), f'image:{position}{suffix}').hex
             scene.update(fields, state=state)
             row.value = json.dumps(journal, ensure_ascii=False)
             return deepcopy(scene)

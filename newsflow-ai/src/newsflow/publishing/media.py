@@ -21,9 +21,12 @@ class MediaInspectionError(Exception):
 
 
 class FFprobeMediaInspector:
+    def __init__(self, executable: Path | None = None):
+        self.executable = executable
+
     def inspect(self, path: Path) -> dict:
         try:
-            probe = FFmpegAdapter.executable("ffprobe", None)
+            probe = FFmpegAdapter.executable("ffprobe", self.executable)
             result = subprocess.run(
                 [
                     str(probe),

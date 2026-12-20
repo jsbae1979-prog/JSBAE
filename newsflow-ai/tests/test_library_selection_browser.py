@@ -67,11 +67,79 @@ def card(page, row):
     return page.locator(f'[data-content-id="own-{row["id"]}"]')
 
 
+def test_new_character_studio_video_uses_its_project_route(app,browser,library_data):
+    ident="e"*32
+    movie=f"/api/character-studio/projects/{ident}/assets/final-3.mp4"
+    thumbnail="/image-studio/assets/studio-"+("a"*64)+".png"
+    row=dict(id="character-studio:"+ident,kind="character",technicalStatus="completed",title="새 쇼츠",
+             mediaUrl=movie,thumbnailUrl=thumbnail,sourceLabel="캐릭터 쇼츠",updatedAt="2026-01-01")
+    with local_server(OperatingRequests(app)) as origin:
+        ctx=browser.new_context()
+        ctx.route("**/*",lambda route:route.continue_() if route.request.url.startswith(origin+"/") else route.abort())
+        def include_new(route):
+            data=route.fetch().json()
+            data["projects"].append(row)
+            route.fulfill(json=data)
+        ctx.route("**/api/studio/modules/library*",include_new)
+        page=ctx.new_page();page.goto(origin+"/studio/library")
+        page.locator(".mg-type-menu").get_by_role("button",name="캐릭터 쇼츠",exact=False).click()
+        card(page,row).click()
+        detail=page.locator(".mg-library-detail")
+        expect(detail.locator("video")).to_have_attribute("src",movie)
+        expect(detail.get_by_role("link",name="다운로드")).to_have_attribute("href",movie+"?download=true")
+        expect(detail.get_by_role("link",name="제작실로 이동")).to_have_attribute("href","/studio/characters?project="+ident)
+        expect(detail.get_by_role("link",name="선택한 원본 작업 상세")).to_have_count(0)
+        expect(detail.get_by_role("button",name="이 콘텐츠 삭제")).to_be_enabled()
+        ctx.close()
+
+
 def check_payload(request, endpoint, identifiers):
     assert request.url.endswith('/api/studio/library/' + endpoint)
     payload = parse_qs(request.post_data or '')
     assert set(json.loads(payload['items'][0])) == set(identifiers)
     assert payload['confirm'] == ['true'] and payload.get('csrf_token')
+
+
+def test_studio_shorts_select_delete_restore_without_changing_movie(app, browser):
+    studio = app.state.character_studio
+    sources = {}
+    rows = []
+    for i in range(2):
+        ident = uuid4().hex
+        folder = studio.folder(ident)
+        folder.mkdir(parents=True)
+        clip = b"offline library test" + bytes([i])
+        title = f"단체 사진 {i + 1}"
+        data = dict(id=ident, title=title, status="complete", created_at="2026-12-19T00:00:00Z",
+                    output="final-2.mp4", output_sha256=sha256(clip).hexdigest())
+        sources[folder / "final-2.mp4"] = clip
+        sources[folder / "project.json"] = json.dumps(data).encode()
+        rows.append(dict(id="character-studio:" + ident, title=title))
+    for path, data in sources.items():
+        path.write_bytes(data)
+    with local_server(OperatingRequests(app)) as origin:
+        ctx, page, posts, errors = open_library(browser, origin)
+        for row in rows:
+            box = page.get_by_role("checkbox", name=row["title"] + " 선택", exact=True)
+            expect(box).to_be_enabled()
+            box.check()
+        page.get_by_role("button", name="선택 삭제", exact=True).click()
+        modal = page.get_by_role("dialog", name="라이브러리에서 삭제")
+        expect(modal).to_be_visible()
+        assert not posts
+        modal.get_by_role("button", name="휴지통으로 이동").click()
+        expect(modal).to_have_count(0)
+        check_payload(posts[0], "remove", [r["id"] for r in rows])
+        page.reload()
+        trash = open_trash(page)
+        for row in rows:
+            expect(card(page, row)).to_have_count(0)
+            expect(trash.get_by_role("checkbox", name=row["title"] + " 완전 삭제 선택")).to_be_disabled()
+            trash.get_by_role("button", name=row["title"] + " 복원", exact=True).click()
+            expect(card(page, row)).to_be_visible()
+        assert len(posts) == 3 and not errors
+        assert all(path.read_bytes() == data for path, data in sources.items())
+        ctx.close()
 
 
 def open_trash(page):

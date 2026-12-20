@@ -58,16 +58,34 @@ def test_accounts_metadata_no_external_login_on_open(app,browser,connected,tmp_p
         assert labels=={'Synthetic 101','Synthetic 102'}, 'Synthetic account metadata mismatch'
         assert 'synthetic-user-' not in response.text() and 'synthetic-page-' not in response.text()
         panel=page.locator('section').filter(has=page.get_by_role('heading',name='Facebook · Instagram 연결',exact=True)).last
-        expect(panel.get_by_text('Synthetic 101',exact=True)).to_be_visible()
-        expect(panel.get_by_text('Synthetic 102',exact=True)).to_be_visible()
+        expect(panel.get_by_role('button',name='계정 관리')).to_have_count(2)
+        expect(panel.get_by_label('본인 사용자 토큰')).not_to_be_visible()
+        expect(panel.get_by_role('button',name='연결 해제')).not_to_be_visible()
+        panel.get_by_role('button',name='계정 추가').click()
         expect(panel.get_by_role('button',name='토큰 확인 · 페이지 조회')).to_be_disabled()
         expect(panel.get_by_label('본인 사용자 토큰')).to_have_attribute('type', 'password')
+        panel.get_by_role('button',name='취소',exact=True).click()
+        panel.get_by_role('button',name='계정 관리').first.click()
         panel.get_by_text('권한 · 만료일',exact=True).first.click()
         expect(panel.get_by_text('페이지 토큰: 만료일 미지정 · 철회 시 무효',exact=True).first).to_be_visible()
         assert reads==[1] and not calls and not publisher.graph.calls
         assert 'synthetic-user-' not in page.content() and 'synthetic-page-' not in page.content()
         assert page.evaluate('document.documentElement.scrollWidth<=innerWidth')
         panel.screenshot(path=str(tmp_path/'meta-accounts.png'))
+        ctx.close()
+
+def test_empty_facebook_settings_open_first_connection_without_request(app,browser,connected):
+    with local_server(app) as origin:
+        ctx=context(browser,origin); page=ctx.new_page(); writes=[]
+        page.route('**/api/meta/status',lambda r:r.fulfill(json={'accounts':[], 'executionReady':True}))
+        page.on('request',lambda r:writes.append(r.url) if r.method=='POST' else None)
+        page.goto(origin+'/studio/settings?tab=accounts&platform=facebook')
+        panel=page.locator('.meta-account-summary')
+        expect(panel.get_by_label('본인 사용자 토큰')).to_be_visible()
+        expect(panel.get_by_role('button',name='계정 추가')).to_have_count(0)
+        expect(panel.get_by_role('button',name='토큰 확인 · 페이지 조회')).to_be_disabled()
+        expect(panel.get_by_text('Instagram 이미지 자동 업로드',exact=False)).to_have_count(0)
+        assert not writes
         ctx.close()
 
 def test_selected_account_and_image_publish_use_fake_only(app,browser,connected,tmp_path):
@@ -115,10 +133,11 @@ def test_direct_token_selection_no_relay_no_token_echo(app,browser,connected):
         page.goto(origin+'/studio/settings?tab=accounts')
         panel=page.locator('section').filter(has=page.get_by_role('heading',name='Facebook · Instagram 연결',exact=True)).last
         field=panel.get_by_label('본인 사용자 토큰')
+        panel.get_by_role('button',name='계정 추가').click()
         field.fill('synthetic-browser-user')
         panel.get_by_role('button',name='토큰 확인 · 페이지 조회',exact=True).click()
-        expect(field).to_have_value('')
-        panel.get_by_role('button',name='Synthetic 101 · Instagram 연결 포함 선택',exact=True).click()
+        expect(field).not_to_be_visible()
+        panel.get_by_role('button',name='Synthetic 101 · Instagram 연결 포함 선택').click()
         expect(panel.get_by_text('계정 확인 완료 · 연결할 페이지를 선택하세요',exact=True)).to_have_count(0)
         assert accounts.credential(ids[0],'instagram')[1]=='201'
         assert 'synthetic-browser-user' not in page.content()

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import ast
 import json
 import zipfile
 from pathlib import Path
@@ -15,8 +16,44 @@ MEDIA_HASHES = {
     'ffmpeg.exe': '26f21efe3d78e27699baa71c6fe668c28aaffd56db8ce11f361ed71987119dea',
     'ffprobe.exe': 'a9e63afd32450722e6b1ab94dac955edc643c4943322713c4652185f10246e50',
 }
+# These are the portable multilingual recognizer, voice activity detector and their notices.
+CAPTION_HASHES = {
+    'ggml-base-q5_1.bin': '422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898',
+    'ggml-base.dll': '3eefa9a256a7ef4774ec07d553ccecb771498a92000d0db7ab3443d79b795e86',
+    'ggml-cpu.dll': '91240f9a352783312430e3b5d816621675afd2dfb9df28161bea235c4b7f1ce3',
+    'ggml-silero-v5.1.2.bin': '29940d98d42b91fbd05ce489f3ecf7c72f0a42f027e4875919a28fb4c04ea2cf',
+    'ggml.dll': '4f681cca3014879e623b9b44f69b0864a9ddd530c32ce05c106105f4eec0897a',
+    'silero-LICENSE.txt': '2e63e9a38b6e8fc0c7bc37ce174caca1862870856c6daf5697cfb785e925520b',
+    'vad-speech-segments.exe': '92ddb93ad372210519ec02184037f4e4e986c6a88a1a0d0f78524becf58c56cf',
+    'whisper-cli.exe': 'dc1648751878e91acb5cfaa69bd85cff64ede44497a108844ad9d4f106cb14e8',
+    'whisper-cpp-LICENSE.txt': 'e562a2ddfaf8280537795ac5ecd34e3012b6582a147ef69ba6a6a5c08c84757d',
+    'whisper-model-LICENSE.txt': 'b5d65a59060e68c4ff940e1eddfa6f94b2d68fdf58ed7f4dd57721c997e35e9d',
+    'whisper.dll': '4155edb6868810b56423cb0089fee85f4e8739fb86053b269f4e7c6350ec61ff',
+}
 CONTROLLER = ('__init__.py', 'contract_entry.py', 'windows_live.py', 'restored_install.py', 'local_work.py', 'operation.py', 'higgsfield_key_registration.py', 'portable.py', 'lifecycle.py', 'zip_update.py',
               'publisher_verifier.py', 'verify_manifest_content.ps1')
+
+
+def controller_files(project, entries):
+    """Ship the local imports of the selected launch controllers, including optional operating adapters."""
+    sources = Path(project) / 'tools/bat_distribution'
+    pending, included = list(entries), set()
+    while pending:
+        name = pending.pop()
+        if name in included:
+            continue
+        included.add(name)
+        if not name.endswith('.py'):
+            continue
+        tree = ast.parse((sources / name).read_text(encoding='utf-8-sig'))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.level == 1:
+                modules = [node.module] if node.module else [alias.name for alias in node.names]
+                for module in modules:
+                    candidate = module.split('.')[0] + '.py'
+                    if candidate not in included and (sources / candidate).is_file():
+                        pending.append(candidate)
+    return sorted(included)
 PTH = ('python314.zip\n.\n../site-packages\n../site-packages/win32\n'
        '../site-packages/win32/lib\n../site-packages/pywin32_system32\n'
        '../product\n../controller\n# No import site; no .pth startup code executed.\n')
@@ -28,6 +65,24 @@ def digest(path):
         for block in iter(lambda: stream.read(1024 * 1024), b''):
             result.update(block)
     return result.hexdigest()
+
+
+def verify_caption_tools(tools):
+    folder = ordinary_absolute(tools / 'caption-alignment')
+    for name, expected in CAPTION_HASHES.items():
+        source = ordinary_absolute(folder / name)
+        if not source.is_file() or digest(source) != expected:
+            raise Blocked('caption-material-missing-or-different: ' + name)
+
+
+def stage_media_tools(root, media):
+    materials = dict(MEDIA_HASHES)
+    materials.update({'caption-alignment/' + name: sha for name, sha in CAPTION_HASHES.items()})
+    for name, expected in materials.items():
+        data = ordinary_absolute(media / name).read_bytes()
+        if hashlib.sha256(data).hexdigest() != expected:
+            raise Blocked('media-material-changed-during-packaging')
+        write_member(root, 'tools/' + name, data)
 
 
 def program_records(root):
@@ -143,6 +198,7 @@ def assemble(project, output, python_zip, wheels, wheelhouse, media, source_side
     for name, expected in MEDIA_HASHES.items():
         if digest(media / name) != expected:
             raise Blocked('media-source-binding-mismatch')
+    verify_caption_tools(media)
     output.mkdir()
     root = output / 'staging/NewsFlowAI'
     root.mkdir(parents=True)
@@ -171,13 +227,12 @@ def assemble(project, output, python_zip, wheels, wheelhouse, media, source_side
         write_member(root, name, (project / 'src' / relative).read_bytes())
     copy_tree(root, project / 'frontend/dist', 'app/frontend/dist', excluded_parts={'__pycache__'},
               allowed_suffixes={'.html', '.js', '.css', '.woff', '.woff2', '.svg', '.png', '.jpg', '.webp'})
-    for name in CONTROLLER:
+    for name in controller_files(project, CONTROLLER):
         write_member(root, 'app/controller/bat_distribution/' + name,
                      (project / 'tools/bat_distribution' / name).read_bytes())
     for path in (project / 'tools/bat_distribution/templates').glob('*.bat'):
         write_member(root, path.name, path.read_bytes())
-    for name in MEDIA_HASHES:
-        write_member(root, 'tools/' + name, (media / name).read_bytes())
+    stage_media_tools(root, media)
     copy_tree(root, project / 'src/newsflow/assets/distribution/licenses', 'licenses/product-notices')
     write_member(root, 'licenses/CPython-LICENSE.txt', (root / 'app/runtime/LICENSE.txt').read_bytes())
     binding = json.loads((source_sidecar / 'BINARY_SOURCE_BINDING.json').read_bytes())

@@ -39,6 +39,7 @@ import {
 } from "lucide-react";
 import "./style.css";
 import Workbench from "./studio/Workbench";
+import TrendStudio from "./studio/core/TrendStudio";
 import StopNotice from "./studio/StopNotice";
 import { Thumbnail } from "./studio/Thumbnail";
 import { characterReferenceThumbnail, status as studioStatus } from "./studio/contracts";
@@ -58,6 +59,8 @@ type Project = {
   sourceLabel: string;
 };
 type Workspace = {
+  activeProductions?: string[];
+  runningItems?: Pick<Project,"id"|"title"|"href"|"kind">[];
   schemaVersion: 1;
   capabilities?: { legacyAvailable: boolean; workspaceReadOnly: boolean };
   dataOrigin: "local-workspace" | "development-fixtures";
@@ -230,7 +233,7 @@ function routePage() {
   if (parts[2] === "create" && parts[3])
     return (
       (
-        { news: "shorts", character: "characters", image: "images" } as Record<
+        { news: "shorts", character: "characters", image: "images", trend: "trend" } as Record<
           string,
           string
         >
@@ -304,6 +307,16 @@ function App() {
     if (dialog && !modal.current?.open) modal.current?.showModal();
     if (!dialog && modal.current?.open) modal.current?.close();
   }, [dialog]);
+  useEffect(() => {if(page!=="dashboard"||!data?.activeProductions)return;
+      const baseline=JSON.stringify(data.activeProductions), stop=new AbortController();
+      let busy=false;
+      const refresh=async()=>{if(busy||document.hidden||stop.signal.aborted)return;busy=true;
+        try {const response=await fetch("/api/studio/active-production-ids",{cache:"no-store",signal:stop.signal});
+          if(response.ok&&JSON.stringify(await response.json())!==baseline&&!stop.signal.aborted)await load();
+        }catch{}finally{busy=false}};
+      const timer=window.setInterval(refresh,12000); document.addEventListener("visibilitychange",refresh);
+      return ()=>{stop.abort();window.clearInterval(timer);document.removeEventListener("visibilitychange",refresh)};
+      }, [page,data]);
   function go(value: string) {
     setPage(value);
     history.pushState({}, "", `/studio/${value}`);
@@ -786,8 +799,10 @@ function App() {
                     <button
                       className="stat panel"
                       key={s.label}
-                      title="뉴스 영상·독립 이미지·캐릭터 제작 기록 기준"
-                      onClick={() => bridge(s.label, s.href)}
+                      title={s.label}
+                      onClick={() => s.label === "진행 중 작업" ? info(s.label, data?.runningItems?.length
+                        ? <ul>{data.runningItems.map(x => <li key={x.id}><a href={x.href}>{x.title}</a></li>)}</ul>
+                        : "현재 진행 중인 작업이 없습니다.") : bridge(s.label, s.href)}
                     >
                       <span className={`stat-icon ${s.cls}`}>
                         <s.icon size={26} />
@@ -1055,6 +1070,8 @@ function App() {
                 </span>
               </div>
             </div>
+          ) : page === "trend" ? (
+            <TrendStudio onNavigate={go} />
           ) : (
             <Workbench
               key={`${page}-${routeVersion}`}

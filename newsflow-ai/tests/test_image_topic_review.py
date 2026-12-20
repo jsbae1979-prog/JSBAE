@@ -27,14 +27,16 @@ class TopicReviewTest(unittest.TestCase):
 
     def generate(self, *args, **kwargs):
         self.calls.append((kwargs['request_id'],image_topic_consent.get()))
-        return ImageTopic(topic='새벽 시장의 고양이가 떨어진 귤을 앞발로 굴린다.')
+        return ImageTopic(topic='새벽 시장의 고양이가 떨어진 귤을 앞발로 굴린다.',caption='굴러온 아침')
 
     def click(self, token=''):
         with patch('newsflow.intelligence.api_settings.read_api_settings',return_value=self.settings):
             return suggest_image_topic(self.request, self.id, True, token)
 
     def test_ready_topic_uses_one_claude_call(self):
-        self.assertIn('고양이',self.click()['topic'])
+        response=self.click()
+        self.assertIn('고양이',response['topic'])
+        self.assertEqual(response['caption'],'굴러온 아침')
         self.assertEqual(len(self.calls),1)
         self.assertEqual(self.calls[0][1],None)
 

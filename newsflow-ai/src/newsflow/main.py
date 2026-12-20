@@ -34,6 +34,7 @@ from .gui.ai_settings_routes import router as ai_settings_router
 from .gui.api_settings_routes import router as api_settings_router
 from .gui.autopilot_routes import router as autopilot_router
 from .gui.character_routes import router as character_router
+from .gui.character_studio_routes import router as character_studio_router
 from .gui.creation_routes import router as creation_router
 from .gui.curation_routes import router as curation_router
 from .gui.image_post_routes import router as image_post_router
@@ -83,7 +84,10 @@ from .video.service import VideoCoordinator
 def _recover_intelligence_runs(sessions: sessionmaker[Session], data_dir: Path) -> None:
     """Do not interrupt intelligence owned by another active Autopilot worker."""
     try:
-        with FileLock(str(data_dir / "autopilot.lock")).acquire(timeout=0), sessions.begin() as session:
+        with (FileLock(str(data_dir / "autopilot.lock")).acquire(timeout=0),
+              FileLock(str(data_dir / "curation.lock")).acquire(timeout=0), sessions.begin() as session):
+            from .gui.analysis_recovery import reconcile_claims
+            reconcile_claims(session)
             for run in session.scalars(select(IntelligenceRun).where(
                     IntelligenceRun.status == "running", IntelligenceRun.kind.not_in(["feed_image", "feed_card"]))):
                 run.status, run.message, run.finished_at = (
@@ -126,7 +130,9 @@ def create_app(
     video.recover()
     youtube = YouTubeConnectionService(sessions, settings.data_dir)
     youtube.recover()
-    live_publishing = LivePublishingService(sessions, video.outputs, youtube)
+    from newsflow.publishing.media import FFprobeMediaInspector
+    publishing_probe = FFprobeMediaInspector(character_ffprobe)
+    live_publishing = LivePublishingService(sessions, video.outputs, youtube, inspector=publishing_probe)
     live_publishing.recover()
     tiktok = TikTokConnectionService(sessions, settings.data_dir)
     tiktok.recover()
@@ -137,7 +143,7 @@ def create_app(
     social_extensions = {name: ExtendedPublishingService(sessions, video.outputs, name) for name in ("tiktok", "facebook")}
     for extension in social_extensions.values():
         extension.recover()
-    unified_publishing = UnifiedPublishingService(sessions, video.outputs, live_publishing, instagram_publishing, extensions=social_extensions)
+    unified_publishing = UnifiedPublishingService(sessions, video.outputs, live_publishing, instagram_publishing, inspector=publishing_probe, extensions=social_extensions)
     unified_publishing.recover()
     publishing_calendar = PublishingCalendar(sessions, unified_publishing)
     publishing_calendar.recover()
@@ -173,16 +179,23 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        app.state.character_studio.recover_covers()
         scheduler.start()
         publishing_calendar.start()
+        image_delivery = getattr(app.state, "image_video_delivery", None)
+        if image_delivery:
+            image_delivery.start()
         try:
             yield
         finally:
+            app.state.character_studio.close()
             youtube.close()
             tiktok.close()
             instagram.close()
             if hasattr(app.state, 'meta_connections'):
                 app.state.meta_connections.cancel()
+            if image_delivery:
+                image_delivery.close()
             publishing_calendar.close()
             scheduler.close()
             video_ai.close()
@@ -220,6 +233,9 @@ def create_app(
     app.state.image_generation, app.state.image_posts = image_generation, image_posts
     from .creation.image_studio import ImageStudio
     app.state.image_studio = ImageStudio(sessions, settings.data_dir, image_generation)
+    from .character.studio_projects import StudioProjects
+    from .character.studio_runtime import StudioRuntime
+    app.state.character_studio = StudioProjects(settings.data_dir, StudioRuntime(app.state))
     from .creation.top_three_feeds import TopThreeFeeds
     from .creation.feed_readiness import FeedReadiness
     app.state.top_three_feeds = TopThreeFeeds(sessions, settings.data_dir, image_generation,
@@ -321,6 +337,7 @@ def create_app(
     app.include_router(cleanup_router)
     app.include_router(video_router)
     app.include_router(character_router)
+    app.include_router(character_studio_router)
     app.include_router(creation_router)
     from .samples.routes import router as samples_router
     app.include_router(samples_router)
@@ -330,6 +347,8 @@ def create_app(
     app.include_router(tiktok_router)
     app.include_router(instagram_router)
     from .meta.routes import router as meta_router
+    from newsflow.gui.image_video_publish_routes import router as image_video_post_router
+    app.include_router(image_video_post_router)
     app.include_router(meta_router)
     from .gui.publishing_metadata_routes import router as publishing_metadata_router
     app.include_router(publishing_metadata_router)

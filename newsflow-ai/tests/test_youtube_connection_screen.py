@@ -44,16 +44,24 @@ def test_channel_connection_form(app,browser,monkeypatch,tmp_path,configured,pen
         expect(panel.get_by_text('합성 채널',exact=True)).to_be_visible()
         assert not posts
         expect(panel.locator('input[type=password], textarea')).to_have_count(0)
-        button=panel.get_by_role('button',name='Google로 채널 연결',exact=True)
-        expect(button).to_be_disabled()
+        expect(panel.get_by_role('checkbox')).to_have_count(0)
+        expect(p.get_by_text('게시 초안만 지원',exact=True)).to_be_visible()
+        expect(p.get_by_role('button',name='tiktok 계정 설정')).to_have_count(0)
         if pending:
             expect(panel.get_by_role('button',name='Google 로그인 창 다시 열기')).to_be_visible()
             expect(panel.get_by_role('button',name='연결 취소',exact=True)).to_be_visible()
-        else:
+        elif configured:
+            panel.get_by_role('button',name='채널 추가').click()
+            button=panel.get_by_role('button',name='Google로 채널 연결',exact=True)
+            expect(button).to_be_disabled()
             panel.get_by_role('checkbox').check()
-            if configured and supported:
+            if supported:
                 expect(button).to_be_enabled()
-                panel.get_by_label('연결할 채널',exact=True).select_option('7')
+                panel.get_by_role('button',name='취소',exact=True).click()
+                panel.get_by_role('button',name='채널 관리').click()
+                panel.get_by_role('button',name='다시 연결',exact=True).click()
+                expect(panel.get_by_role('checkbox')).not_to_be_checked()
+                panel.get_by_role('checkbox').check()
                 panel.get_by_role('button',name='Google로 다시 연결',exact=True).click()
                 expect(panel.get_by_role('alert')).to_contain_text('처리를 완료하지 못했습니다')
                 assert len(posts)==1 and posts[0][1]['account_id']==['7'] and posts[0][1]['consent']==['true']
@@ -68,7 +76,7 @@ def test_channel_connection_form(app,browser,monkeypatch,tmp_path,configured,pen
             raw=b'{"installed":{"client_id":"fake.apps.googleusercontent.com","client_secret":"SYNTHETIC_CLIENT"}}'
             upload.set_input_files({'name':'desktop.json','mimeType':'application/json','buffer':raw})
             panel.get_by_role('button',name='설정 파일 저장',exact=True).click()
-            expect(panel.get_by_role('alert')).to_contain_text('처리를 완료하지 못했습니다')
+            expect(panel.get_by_role('alert')).to_contain_text('설정 파일을 저장하지 못했습니다')
             assert len(posts)==1 and posts[0][0].endswith('/youtube/client')
             assert posts[0][1]['client_json']==[raw.decode()] and posts[0][1]['csrf_token']
             assert 'SYNTHETIC_CLIENT' not in panel.inner_text()

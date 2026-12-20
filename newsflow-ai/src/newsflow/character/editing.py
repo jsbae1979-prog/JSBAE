@@ -27,11 +27,11 @@ from .episode_policy import (
 )
 
 
-def edit_timeline(story, target_seconds, presets=None):
+def edit_timeline(story, target_seconds, presets=None, *, precise=False):
     """Quantize at 30 fps; preserve natural timing for newly accepted boundary cases."""
     presets = presets or load_edit_presets()
     scenes = _get(story, 'scenes', [])
-    if type(target_seconds) is not int or target_seconds not in range(15, 61, 5) or not scenes:
+    if type(target_seconds) is not int or target_seconds not in range(15, 61, 1 if precise else 5) or not scenes:
         raise CharacterError('media')
     total = total_playback_seconds(story, presets)
     from .episode_policy import valid_playback_seconds

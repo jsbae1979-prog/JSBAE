@@ -107,7 +107,7 @@ def test_valid_label_does_not_repair_a_wrong_json_score():
 
 @pytest.mark.parametrize("prepared", ["claude_api"], indirect=True)
 @pytest.mark.parametrize("factual_collision", [False, True])
-def test_eighty_one_article_fake_wire_preserves_billing_and_blocks_factual_collision(
+def test_eighty_one_article_fake_wire_preserves_billing_and_repairs_factual_collision(
         client, app, prepared, monkeypatch, factual_collision):
     svc, _fake, _mode, _options, _ids = prepared
     ctx = extend_collection(app, 81)
@@ -131,26 +131,23 @@ def test_eighty_one_article_fake_wire_preserves_billing_and_blocks_factual_colli
     monkeypatch.setattr(adapter, "_open", send)
     svc.api_providers["claude_api"] = adapter
     options = Options("claude-sonnet-4-6", timeout=180, max_tokens=7000)
-    if factual_collision:
-        with pytest.raises(IntelligenceError) as caught:
-            svc.analyze(ids, "claude_api", True, options, curate=True, trend_snapshot=SNAPSHOT, curation_top_k=3)
-        assert caught.value.code == "ai_bad_response" and not caught.value.retryable
-    else:
-        svc.analyze(ids, "claude_api", True, options, curate=True, trend_snapshot=SNAPSHOT, curation_top_k=3)
+    svc.analyze(ids, "claude_api", True, options, curate=True, trend_snapshot=SNAPSHOT, curation_top_k=3)
     assert len(calls) == 1 and calls[0][1] == 180 and not adapter.last_retried
     assert "tools" not in json.loads(calls[0][0].data)
     with app.state.sessions() as session:
         run = session.scalar(select(IntelligenceRun).where(IntelligenceRun.kind == "analysis"))
         reservation = session.scalar(select(APIRequestReservation))
-        assert run.status == reservation.status == ("failed" if factual_collision else "success")
+        assert run.status == reservation.status == "success"
         assert reservation.usage["completion_tokens"] == 6000 and reservation.test_only
         assert reservation.bounds["search_calls"] == 0
         assert session.scalar(select(ContentDraft)) is None
         if factual_collision:
-            assert run.result == {"dispatch_state": "sent_or_unknown", "analysis_failure": {
+            assert '피해자' not in run.result["ranking"][0]["reason"]
+            assert run.result["source_repair"]["initial_failure"] == {
                 "failure_reason": "curation_numbers", "number_field": "reason",
-                "number_check": {"position": 1, "unmatched_count": 1, "origin_hint": "evaluation_metadata_only"}}}
+                "number_check": {"position": 1, "unmatched_count": 1, "origin_hint": "evaluation_metadata_only"}}
         else:
+            assert "source_repair" not in run.result
             assert len(run.result["comparisons"]) == 81 and len(run.result["ranking"]) == 3
 
 
@@ -158,3 +155,42 @@ def test_numeric_diagnostic_attributes_are_whitelisted_again_on_save():
     error = CurationValidationError("curation_numbers", number_field="reason")
     error.number_field = {"private": "DO_NOT_PERSIST"}
     assert error.diagnostics() == {"failure_reason": "curation_numbers"}
+
+
+def test_local_repair_keeps_received_response_and_strict_manual_validation():
+    from copy import deepcopy
+    from newsflow.intelligence.curation_repair import validate_received_ranking
+    a = article()
+    e = enrich({"articles": [a], "groups": [[1]]}, None, NOW, top_k=3, feed_copy=True)
+    candidate = CuratorResponse("claude_api").analyze(e, Options())
+    candidate["ranking"][0]["summary"] = "근거 없는 수치 99999명이 섞였습니다."
+    original = deepcopy(candidate)
+    with pytest.raises(CurationValidationError):
+        validate_ranking(candidate, e)
+    result = validate_received_ranking(candidate, e)
+    assert result["ranking"][0]["score"] == original["ranking"][0]["score"]
+    assert "99999" not in result["ranking"][0]["summary"]
+    assert candidate == original
+    e["articles"][0].update(title="…", summary="", sources=[])
+    with pytest.raises(CurationValidationError) as failure:
+        validate_received_ranking(candidate, e)
+    assert failure.value.number_field == "summary" and candidate == original
+
+
+def test_cross_article_claim_regrounds_title_only_sibling_and_keeps_supported_rank():
+    from copy import deepcopy
+    from newsflow.intelligence.curation_repair import validate_received_ranking
+    titles = ["기준금리 결정 앞둔 시장", "축제 접수 기간 안내", "연구 결과 공개", "주택 예산 998억원 확정"]
+    rows = [{**article(), "id": i, "title": title, "summary": "관측 결과가 공개됐습니다." if i == 3 else ""}
+            for i, title in enumerate(titles, 1)]
+    evidence = enrich({"articles": rows, "groups": [[i] for i in range(1,5)]}, None, NOW,
+                      top_k=3, feed_copy=True)
+    candidate = CuratorResponse("claude_api").analyze(evidence, Options())
+    candidate["ranking"][0]["summary"] = "은행권 예산 998억원이 확정됐습니다."
+    candidate["ranking"][1]["summary"] = "배정된 기사에 없는 공연 취소 주장입니다."
+    original = deepcopy(candidate)
+    fixed = validate_received_ranking(candidate, evidence)
+    assert candidate == original
+    assert [entry["rank"] for entry in fixed["source_repair"]["ranking"]] == [1,2]
+    assert "공연 취소" not in fixed["ranking"][1]["summary"]
+    assert all(fixed["ranking"][2][k] == v for k, v in original["ranking"][2].items())

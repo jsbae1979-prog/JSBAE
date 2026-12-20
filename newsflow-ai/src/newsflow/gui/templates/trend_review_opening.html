@@ -1,0 +1,15 @@
+{% extends 'base.html' %}
+{% block title %}시작 구도 확인{% endblock %}
+{% block content %}
+<section class="easy-page"><h1>{{ item.position }}번 장면 시작 구도</h1>
+<img style="width:min(100%,280px);max-height:55vh;object-fit:contain" alt="촬영에 사용할 시작 이미지" src="?review_media=true&amp;crop_side={{side}}">
+<p><a href="?inspect_clip=true&amp;crop_side=left">왼쪽 중심</a> · <a href="?inspect_clip=true&amp;crop_side=right">오른쪽 중심</a></p>
+<p>{{item.expected}}</p><p>이미 손에 든 소품을 조금 더 들어 올린 뒤, 대본의 다음 행동으로 이어갑니다.</p>
+<form method="post" action="/api/trend/runs/{{run_id}}/remaining-scenes" class="creation-form">{{ csrf_field() }}
+<input type="hidden" name="revision" value="{{item.revision}}"><input type="hidden" name="binding" value="{{item.sha256}}">
+<input type="hidden" name="crop_side" value="{{side}}">
+<label>확인한 주체<select name="motion_reviewer" required><option value="local_editor">작업자 직접 확인</option><option value="codex">Codex 화면 확인</option></select></label>
+<label>구도에서 확인한 내용<textarea name="review_note" minlength="8" maxlength="300" required></textarea></label>
+<label><input type="checkbox" name="consent" value="true" required> 주인공과 소품이 한 화면에 보이고 다음 동작이 가능합니다.</label>
+<button type="submit">이 구도로 촬영 계속</button></form></section>
+{% endblock %}

@@ -15,7 +15,7 @@ from newsflow.oauth.production_dpapi import (
 from newsflow.distribution.windows_profile import unlinked
 
 _REQUEST = ContextVar('youtube_connection_request', default=None)
-_ACTIONS = re.compile(r'/youtube/(?:client|connect(?:/[1-9][0-9]*/(?:cancel|reopen))?)\Z')
+_ACTIONS = re.compile(r'/youtube/(?:client|connect(?:/[1-9][0-9]*/(?:cancel|reopen|profile))?)\Z')
 
 class _Client(YouTubeClientStore):
     def __init__(self, owner):
@@ -58,6 +58,12 @@ class _Vault(ProductionWindowsCredentialVault):
 
 class ChromeOAuthBrowser:
     def open(self, authorization_url):
+        self._launch(authorization_url, '--new-window')
+
+    def open_guest(self, authorization_url):
+        self._launch(authorization_url, '--guest')
+
+    def _launch(self, authorization_url, window_mode):
         require_production_activation()
         if not isinstance(authorization_url, SecretStr):
             raise ProtocolError('transport_invalid')
@@ -72,7 +78,7 @@ class ChromeOAuthBrowser:
                          Path.home() / 'AppData/Local/Google/Chrome/Application/chrome.exe'):
                 path = unlinked(path)
                 if path.is_file():
-                    process = subprocess.Popen([str(path), '--new-window', value], shell=False,
+                    process = subprocess.Popen([str(path), window_mode, value], shell=False,
                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                         close_fds=True)
                     if process.poll() in (None, 0):
@@ -95,8 +101,9 @@ class YouTubeConnectionAccess:
     def wrap(self, normal, authenticated):
         owner = self
         async def call(scope, receive, send):
-            if (scope.get('type') != 'http' or scope.get('method') != 'POST'
-                    or not _ACTIONS.fullmatch(scope.get('path', ''))):
+            if not (scope.get('type') == 'http' and (
+                    (scope.get('method') == 'POST' and (_ACTIONS.fullmatch(scope.get('path', '')) or re.fullmatch(r'/publishing/unified/[1-9][0-9]*/execute', scope.get('path', '')))) or
+                    (scope.get('method') == 'GET' and scope.get('path') == '/api/trend/popular'))):
                 return await normal(scope, receive, send)
             token = _REQUEST.set(owner)
             try:

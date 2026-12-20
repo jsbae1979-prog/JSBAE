@@ -47,10 +47,20 @@ class RefusedBudget:
     def finish(self,*args,**kwargs):raise AssertionError('A refused reservation cannot finish')
 
 
-def test_expired_connection_refusal_has_no_provider_call_and_persists_safe_read_model(sessions,tmp_path):
+def test_connection_age_alone_does_not_invalidate_same_model(sessions,tmp_path):
     configured(sessions)
     with sessions.begin() as session:
         _set(session,'api_claude_api_verified_model','claude-sonnet-4-6')
+        _set(session,'api_claude_api_authentication_verified_at',(utcnow()-timedelta(hours=25)).isoformat())
+    service,_,adapter,identifier=episode(tmp_path,sessions,APIBudgetService(sessions))
+    service.write(identifier,consent=True)
+    assert len(adapter.bodies)==1
+
+
+def test_changed_model_refusal_has_no_provider_call_and_persists_safe_read_model(sessions,tmp_path):
+    configured(sessions)
+    with sessions.begin() as session:
+        _set(session,'api_claude_api_verified_model','previous-model')
         _set(session,'api_claude_api_authentication_verified_at',(utcnow()-timedelta(hours=25)).isoformat())
     service,authoring,adapter,identifier=episode(tmp_path,sessions,APIBudgetService(sessions))
     with pytest.raises(CharacterError):service.write(identifier,consent=True)

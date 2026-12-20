@@ -231,7 +231,7 @@ def queue_advance(request: Request, identifier: str, consent: bool = Form(False)
 @router.post('/api/studio/characters/{job_id}/regeneration/quote')
 def regeneration_quote(request: Request, job_id: str, position: int = Form(..., ge=1, le=60), consent: bool = Form(False)):
     try:
-        request.app.state.character.prepare_regeneration(job_id, position, consent=consent)
+        request.app.state.character.prepare_regeneration(job_id, position, consent=consent, cost_confirmation_only=True)
         return {'id':job_id,'state':request.app.state.character.read(job_id)['state']}
     except (ValueError, OSError, CharacterError, ProviderError):
         raise public_problem() from None
@@ -240,7 +240,7 @@ def regeneration_quote(request: Request, job_id: str, position: int = Form(..., 
 @router.post('/api/studio/characters/{job_id}/regeneration/submit')
 def regeneration_submit(request: Request, job_id: str, quote_hash: str = Form(..., max_length=64), consent: bool = Form(False)):
     try:
-        request.app.state.character.regenerate_scenes(job_id, consent=consent, quote_hash=quote_hash)
+        request.app.state.character.regenerate_scenes(job_id, consent=consent, quote_hash=quote_hash, cost_confirmation_only=True)
         return {'id':job_id,'state':request.app.state.character.read(job_id)['state']}
     except (ValueError, OSError, CharacterError, ProviderError):
         raise public_problem() from None

@@ -154,7 +154,23 @@ def rows(session, model_name, columns, *, limit=100, reservations_only=False):
         query = query.order_by(order.desc())
         if hasattr(model, "id"): query = query.order_by(model.id.desc())
     if limit is not None: query = query.limit(limit)
-    return [dict(zip(names, map(value, row))) for row in session.execute(query)]
+    result = [dict(zip(names, map(value, row))) for row in session.execute(query)]
+    if model_name == "PlatformAccount":
+        from newsflow.oauth.youtube import youtube_grant_expired
+        channel_fields = ("channel", "channel_title", "channel_handle")
+        keys = [f"youtube.{field}.{row['id']}" for row in result if "label" in row and row.get("platform") == "youtube"
+                for field in channel_fields]
+        settings = dict(session.execute(select(m.AppSetting.key,m.AppSetting.value).where(
+            m.AppSetting.key.in_(keys))).all()) if keys else {}
+        for account in result:
+            if account.get("platform") == "youtube" and "label" in account:
+                for field in channel_fields:
+                    account["channel_id" if field == "channel" else field] = settings.get(f"youtube.{field}.{account['id']}")
+            if account.get("platform") == "youtube" and account.get("api_ready") and youtube_grant_expired(
+                session, session.get(m.OAuthConnection, account["id"])
+            ):
+                account.update(status="not_connected", api_ready=False)
+    return result
 
 
 def published_content(session):
@@ -211,14 +227,36 @@ def publication_records(session):
     """The dashboard count and its drill-down use the same confirmed receipts."""
     import sys
     from newsflow.meta.models import MetaPublication
+    from newsflow.meta.permalinks import receipt_links
     from newsflow.meta.vault import local_owner
     records = []
     if sys.platform == 'win32':
-        for row in session.scalars(select(MetaPublication).where(
-                MetaPublication.owner == local_owner(), MetaPublication.state == 'published')):
+        published = session.scalars(select(MetaPublication).where(
+            MetaPublication.owner == local_owner(), MetaPublication.state == 'published')).all()
+        links = receipt_links(session, [row.id for row in published if row.platform == 'instagram'])
+        from newsflow.meta.export_preview import preview_key
+        keys = {preview_key(row.owner, row.media_sha256) for row in published
+                if row.content_id.startswith('export:') and row.media_kind == 'video'}
+        posters = set(session.scalars(select(m.AppSetting.key).where(m.AppSetting.key.in_(keys)))) if keys else set()
+        for row in published:
             records.append({'projectId':row.content_id, 'platform':row.platform, 'remoteId':row.remote_id,
+                            'mediaKind':row.media_kind,
+                            **({'thumbnailUrl':f'/api/studio/publications/{row.id}/thumbnail'}
+                               if preview_key(row.owner, row.media_sha256) in posters else {}),
+                            'permalink':links.get(row.id),
                             'title':(row.caption or '').strip().split('\n')[0] or row.content_id,
                             'at':value(row.published_at or row.updated_at), 'account':row.target_id})
+    for job in session.scalars(select(m.IntelligenceRun).where(m.IntelligenceRun.kind=="image_video_publish",
+            m.IntelligenceRun.provider=="youtube",m.IntelligenceRun.status=="published")):
+        receipt=job.result or {}
+        if receipt.get("remoteId"):
+            records.append({"projectId":job.options["project"],"platform":"youtube","remoteId":receipt["remoteId"],
+                            "title":job.options["copy"]["title"],"at":value(job.finished_at),"account":job.options["identity"]})
+    for job in session.scalars(select(m.IntelligenceRun).where(m.IntelligenceRun.kind=="tiktok_direct_post",
+            m.IntelligenceRun.status=="published")):
+        records.append({"projectId":job.options["project"],"platform":"tiktok","remoteId":job.result.get("remoteId"),
+                        "title":job.options["caption"].splitlines()[0],"at":value(job.finished_at),
+                        "account":job.result.get("username"),"permalink":job.result.get("url")})
     projects, uploads = published_content(session)
     for project_id, entries in projects.items():
         for entry in entries:
@@ -505,7 +543,8 @@ def trend_image_usage(session, run_id):
         scenes = json.loads(row.value).get('scenes', []) if row else []
         if not isinstance(scenes, list): return None
         observed, missing, total = Decimal(0), 0, 0
-        for scene in scenes:
+        entries = [entry for scene in scenes if isinstance(scene, dict) for entry in (scene.get('original'), scene)]
+        for scene in entries:
             if not isinstance(scene, dict) or scene.get('state') != 'success': continue
             draft_id = scene.get('draft_id')
             draft = session.get(m.IntelligenceRun, draft_id) if type(draft_id) is int else None
@@ -542,11 +581,28 @@ def scheduled_run_progress(run, characters, session=None):
     if session is None:
         return progress
     artifacts = flow.get('artifacts') or {}
+    import json
+    video = artifacts.get('video') or {}
+    if video.get('image_first_run_id') == run.id:
+        journal = session.get(m.AppSetting,'trend.videos:' + str(run.id))
+        try:
+            record = json.loads(journal.value) if journal else {}
+            rows = record.get('scenes',[])
+            expected = next((artifacts[k]['plan_hash'] for k in ('timed_review','narration_audio','scene_directions')
+                             if (artifacts.get(k) or {}).get('plan_hash')),None)
+            if (expected and record.get('plan_hash') == expected and isinstance(rows,list) and rows
+                    and all(isinstance(r,dict) and r.get('position') == i for i,r in enumerate(rows))):
+                done = [r.get('state') == 'downloaded' and bool(r.get('sha256')) for r in rows]
+                next_index = next((i for i,ok in enumerate(done) if not ok),None)
+                progress.update(sceneCount=len(rows),completedScenes=sum(done),
+                                currentScene=next_index+1 if next_index is not None else None,
+                                sceneState=rows[next_index].get('state') if next_index is not None else 'downloaded')
+        except (ValueError,TypeError,AttributeError):
+            pass
     script = artifacts.get('script') or {}
     draft_id = script.get('draft_id')
     if type(draft_id) is not int:
         return progress
-    import json
     scenes = None
     for stage in ('narration_audio', 'scene_directions'):
         receipt = artifacts.get(stage) or {}
@@ -589,6 +645,9 @@ def _run_progress(run, characters, session=None):
                 labels = ['참고 영상 화면 6장 분석' if title == '참고 영상 대본 분석' else title for title in labels]
             stage=content.get('stage')
             steps=trend_progress_steps(content, run.status)
+            inspections = (content.get('artifacts', {}).get('prepare_video') or {}).get('scene_inspection_version')
+            if inspections == 1 and (run.message or '').startswith('장면 검수 · '):
+                return {'label':'장면 검수', 'steps':steps, 'detail':run.message.split(' · ',1)[1]}
             if (content.get('pending_repair') and run.status == 'running'
                     and type(stage) is int and 0 <= stage < len(labels)):
                 return {'label': labels[stage] + ' · AI 자동 교정', 'steps': steps,
@@ -634,6 +693,9 @@ def _run_progress(run, characters, session=None):
                 return {'label':'대본 후보 평가에서 중단', 'steps':steps, 'reviews':details}
             if run.status=='completed':
                 result={'label':'제작 완료','completed':len(labels),'total':len(labels),'percent':100,'steps':steps}
+                restart = options.get('scene_restart') or {}
+                if type(restart.get('restored')) is int and type(restart.get('total')) is int:
+                    result['label'] += f" · 재시작 시 {restart['restored']}/{restart['total']}개 장면 복구"
                 if session is not None:
                     render_id=(content.get('artifacts', {}).get('wait_video') or {}).get('render_id')
                     render=session.get(m.RenderJob,render_id) if type(render_id) is int else None
@@ -689,7 +751,18 @@ def _run_progress(run, characters, session=None):
                                 if notes:
                                     result['detail']=(result.get('detail','')+' 화면 표본에서 확인할 부분: '+' / '.join(notes)).strip()
                             elif visual_review.get('status') == 'unverified':
-                                result['detail']=(result.get('detail','')+' 장면 화면 검수는 완료되지 않았습니다.').strip()
+                                reason = {
+                                    'scene_receipt': '장면 파일과 저장 기록을 확인하지 못했습니다.',
+                                    'frame_sampling': '영상에서 검수할 화면을 추출하지 못했습니다.',
+                                    'review_input': '장면 순서와 연출 정보를 확인하지 못했습니다.',
+                                    'review_budget': '사용 승인 또는 비용 확인 단계에서 화면 검수가 중단됐습니다.',
+                                    'review_request': '화면 검수 요청 결과를 확인하지 못했습니다.',
+                                    'review_output_limit': '검수 응답이 출력 한도에서 끊겼습니다.',
+                                    'review_format': '검수 응답의 형식을 확인할 수 없습니다.',
+                                    'review_response': '화면 검수 응답에서 유효한 결과를 읽지 못했습니다.',
+                                    'no_reserved_budget': '이번 제작에는 화면 검수 비용이 배정되지 않았습니다.',
+                                }.get(visual_review.get('reason'), '장면 화면 검수는 완료되지 않았습니다.')
+                                result['detail'] = (result.get('detail', '') + ' ' + reason).strip()
                         except (TypeError,ValueError,AttributeError,KeyError):
                             pass
                     if isinstance(reference, dict) and type(reference.get('visual_sampled')) is bool:
@@ -749,8 +822,18 @@ def _run_progress(run, characters, session=None):
                             total = len(scenes)
                             done = sum(s.get('state') == 'downloaded' for s in scenes)
                             label = f'영상 장면 {done}/{total}개 완료'
-                            detail = ('모든 장면을 준비했습니다. 최종 합성 및 저장 상태를 확인하고 있습니다.'
-                                      if done == total else '완료된 영상 장면 수입니다. 나머지 장면을 제작하고 있습니다.')
+                            restart = options.get('scene_restart') or {}
+                            if restart.get('total') == total and type(restart.get('restored')) is int:
+                                label += f" · 재시작 시 {restart['restored']}개 복구"
+                            current = next((i for i, s in enumerate(scenes) if s['state'] != 'downloaded'), total)
+                            if current == total:
+                                detail = '모든 장면이 준비되어 최종 합성·저장 상태를 확인하고 있습니다.'
+                            else:
+                                state = scenes[current]['state']
+                                action = {'submitted':'공급사 접수 완료 · 결과 확인 중',
+                                          'submitting':'공급사 접수 확인 중', 'pending':'제작 준비 중',
+                                          'quoted':'견적 확인 완료 · 생성 준비 중'}.get(state, '요청 결과 확인 필요')
+                                detail = f'{current + 1}/{total}번 장면 · {action}'
                             return {'label':label, 'completed':done, 'total':total,
                                     'percent':int(done*100/total), 'steps':steps, 'detail':detail}
                     except (ValueError, TypeError, AttributeError):
@@ -910,14 +993,18 @@ def trend_status(request: Request, schedule: str = ''):
         model = m.ScheduledRun
         query = select(model).where(model.options['content_workflow']['mode'].as_string() == 'trend_shorts',
                                     model.options['history_hidden'].as_boolean().is_not(True))
-        query = query.order_by(model.created_at.desc(), model.id.desc())
         if schedule:
             query = query.where(model.schedule_id == schedule).limit(1)
         else:
-            query = query.where(model.status == 'completed')
+            from sqlalchemy import case
+            manual = model.options['execution_origin'].as_string() == 'studio'
+            resumable = model.status.in_(('queued','pending','dispatching','running','waiting_review','interrupted','blocked','failed'))
+            query = query.where((manual & resumable) | (model.status == 'completed'))
+            query = query.order_by(case((manual,0),else_=1))
+        query = query.order_by(model.created_at.desc(),model.id.desc())
         for run in session.scalars(query.execution_options(yield_per=1)):
             results = scheduled_results(run, state, session)
-            if not schedule and not results:
+            if not schedule and run.status == 'completed' and not results:
                 continue
             flow = (run.options or {}).get('content_workflow', {})
             from newsflow.scheduler.content_workflow import stages_for
@@ -1012,6 +1099,7 @@ def module_view(request: Request, module: Module, section: str = '', schedule: s
         "commandsAvailable": True,
         "collections": {},
     }
+    library_items = module == "library" and section == "items"
     publication_sources = {}
     if module == "automation":
         scheduler = getattr(state, "scheduler", None)
@@ -1217,7 +1305,7 @@ def module_view(request: Request, module: Module, section: str = '', schedule: s
                         "targets": [
                             {
                                 k: target[k]
-                                for k in ("platform", "status", "draft_id", "can_continue")
+                                for k in ("platform", "status", "draft_id", "can_continue", "account_id", "account_label")
                                 if k in target
                             }
                             for target in cohort["targets"]
@@ -1272,16 +1360,28 @@ def module_view(request: Request, module: Module, section: str = '', schedule: s
         character_jobs = state.character.listing()
         result["collections"]["jobs"] = character_rows(state, character_jobs)
     if module in {"library", "shorts", "publishing", "settings"}:
-        work = workspace_view(request, include_library_hidden=module in {'shorts', 'settings'})
+        work = workspace_view(request, include_library_hidden=module in {'shorts', 'settings'}, include_exports=module == 'library', projects_only=library_items)
         result["projects"] = work["projects"]
-        result["services"] = work["services"]
+        if not library_items:
+            result["services"] = work["services"]
         if module == 'publishing':
             result['projects'] = [item for item in result['projects']
                 if item.get('mediaUrl') and item['technicalStatus'] in {'success', 'completed'}]
         if module in {"library", "publishing"}:
             from newsflow.studio.feed_library import images as feed_images
+            from newsflow.studio.character_library import completed_movies
+            studio = getattr(state,'character_studio',None)
+            if module == "publishing":
+                result['characterStudioPending'] = bool(studio and studio.has_active_work())
+            with state.sessions() as session:
+                hidden_studio = {k.removeprefix('library:') for k in session.scalars(select(m.WorkspaceRemoval.key)
+                    .where(m.WorkspaceRemoval.key.startswith('library:character-studio:')))}
+            result['projects'].extend(completed_movies(studio,state.image_studio,
+                hidden_studio | {p['id'] for p in result['projects']}))
             if getattr(state, "top_three_feeds", None) is not None:
                 result["projects"].extend(feed_images(state.top_three_feeds, publishable_only=module == "publishing"))
+            if module == "publishing":
+                result["projects"].sort(key=lambda p:p.get("updatedAt") or "",reverse=True)
         if module == "library":
             from newsflow.samples.catalog import Samples
             from newsflow.studio.library_visibility import LibraryVisibility
@@ -1295,6 +1395,8 @@ def module_view(request: Request, module: Module, section: str = '', schedule: s
             result["collections"]["libraryRemoved"] = removed
             result["libraryRemovalAvailable"] = True
             result["libraryPurgeAvailable"] = True
+            if library_items:
+                return result
     if module == 'analytics':
         work = workspace_view(request, include_library_hidden=True, project_ids=set(publication_sources))
         result['publishedProjects'] = [{**item, 'publications': publication_sources[item['id']]}
@@ -1582,8 +1684,14 @@ def system_startup(request: Request):
 
 
 @router.get("/api/studio/production-context")
-def core_production_context(request: Request):
+def core_production_context(request: Request, shorts_draft_id: int | None = None):
     """Reuse saved TOP3/analysis/script associations; never invoke a provider."""
     from .core_context import production_context
     with request.app.state.sessions() as session:
+        if shorts_draft_id is not None:
+            from fastapi.responses import JSONResponse
+            from .news_short_status import current_short
+            if not 0 < shorts_draft_id <= 2**63 - 1:
+                raise HTTPException(422, "대본 번호를 확인하세요.")
+            return JSONResponse(current_short(session, shorts_draft_id), headers={"Cache-Control": "no-store"})
         return production_context(session)

@@ -24,6 +24,7 @@ from newsflow.intelligence.credentials import AIKeyStore, AnthropicKeyStore, Cre
 ANALYZE = '/api/studio/characters/profiles/analyze'
 AUTO_STORY = '/api/studio/characters/auto-story'
 IMAGE_TOPIC = '/api/image-studio/topic'
+SYNOPSIS = '/api/studio/synopsis'
 TOPICS = re.compile(r'/api/studio/characters/profiles/(char_[a-f0-9]{32})/topics/generate\Z')
 WRITE = re.compile(r'/character/([a-f0-9]{32})/write\Z')
 _ID = re.compile(r'[a-f0-9]{32}\Z')
@@ -124,6 +125,15 @@ class _Authoring(AuthoringAI):
         if action == 'analysis':
             valid = (instruction == CHARACTER_ANALYSIS_INSTRUCTION and schema is AnalysisResult
                      and kind == 'analysis' and isinstance(image_bytes, bytes))
+        elif action == 'synopsis':
+            from newsflow.gui.creation_routes import synopsis_instruction, synopsis_payload, synopsis_schema
+            from newsflow.intelligence.api_settings import read_api_settings
+            expected = synopsis_payload(context['brief'], context['request_id'], self.owner.service.sessions)
+            valid = (provider == 'claude_api' and kind == 'script' and image_bytes is None
+                     and instruction == synopsis_instruction(expected) and options.max_tokens == 400
+                     and options.model == read_api_settings(self.owner.service.sessions, provider).model
+                     and request_id == 'synopsis:' + context['request_id']
+                     and payload == expected and schema is synopsis_schema(expected))
         elif action == 'image_topic':
             from newsflow.gui.creation_routes import TOPIC_BRIEF, ImageTopic, topic_inspiration
             from newsflow.intelligence.api_settings import read_api_settings
@@ -132,6 +142,11 @@ class _Authoring(AuthoringAI):
                      and options.model == read_api_settings(self.owner.service.sessions, provider).model
                      and request_id == 'image-topic:' + context['request_id']
                      and payload == topic_inspiration(context['request_id']))
+        elif action == 'character_studio':
+            access = context.get('studio')
+            self.last_failure['reason'] = 'studio_scope'
+            valid = (access is not None and access.author_owner is self.owner
+                     and access.authorizes(instruction,schema,options,provider,request_id,kind,payload,image_bytes,max_reserved_usd))
         elif action == 'topics':
             valid = (instruction == TOPIC_INSTRUCTION and schema is TopicResponse
                      and kind == 'script' and image_bytes is None)
@@ -196,8 +211,18 @@ class _Authoring(AuthoringAI):
                      and image_ok and options.model == context.get('model')
                      and request_id == context.get('request_id') and payload == context.get('payload')
                      and _trend_limit_ok(max_reserved_usd, context.get('limit')))
-        elif action == 'trend_generated_visual_review':
+        elif action in {'trend_generated_visual_review','trend_scene_inspection'}:
             from newsflow.trend.generated_visual_review import INSTRUCTION, VisualReview
+            if action == 'trend_scene_inspection':
+                from newsflow.trend.scene_inspection import INSTRUCTION, Verdict as VisualReview
+                if context.get('opening_review') is True:
+                    from newsflow.trend.scene_inspection import OPENING_INSTRUCTION as INSTRUCTION, OpeningReview as VisualReview
+                    if context.get('continuation_review') is True:
+                        from newsflow.trend.scene_inspection import CONTINUATION_INSTRUCTION as INSTRUCTION, ContinuationReview as VisualReview
+                    if context.get('spatial_preflight') is True:
+                        from newsflow.trend.scene_inspection import SPATIAL_INSTRUCTION, opening_schema
+                        INSTRUCTION += SPATIAL_INSTRUCTION
+                        VisualReview = opening_schema(spatial=True,continuation=context.get('continuation_review') is True)
             visual_hash = context.get('visual_image_sha256')
             valid = (instruction == INSTRUCTION and schema is VisualReview and kind == 'script'
                      and isinstance(visual_hash,str) and re.fullmatch(r'[a-f0-9]{64}',visual_hash)
@@ -245,11 +270,29 @@ class _Authoring(AuthoringAI):
                     # The original brief and error paths take precedence at the provider input limit.
                     del correction['previous_output']
         token = _KEY_USE.set((self.owner, context, provider))
+        studio_token = None
+        prior_token = None
+        schema_token = None
         try:
+            if action == 'character_studio':
+                from newsflow.character.request_scope import studio_authorization
+                from newsflow.character.studio_prior_review import approved_prior
+                project = access.project()
+                studio_token = studio_authorization.set((project['id'],provider,options.model,kind,request_id))
+                prior_token = approved_prior.set(project.get('prior_claude_grant'))
+                from newsflow.character import studio_schema_recovery as recovery
+                if project.get('schema_replacement'):
+                    schema_token = recovery.active.set(recovery.evidence(project,access.app.state.sessions))
             return super().generate(instruction, payload, schema, options, provider=provider,
                 request_id=request_id, consent=consent, image_bytes=image_bytes, kind=kind,
                 max_reserved_usd=max_reserved_usd, story_review=story_review, cost_review=cost_review)
         finally:
+            if schema_token is not None:
+                recovery.active.reset(schema_token)
+            if studio_token is not None:
+                studio_authorization.reset(studio_token)
+            if prior_token is not None:
+                approved_prior.reset(prior_token)
             _KEY_USE.reset(token)
 
 
@@ -288,7 +331,7 @@ class _Requests:
         topic = TOPICS.fullmatch(path)
         write = WRITE.fullmatch(path)
         if (scope.get('type') != 'http' or scope.get('method') != 'POST'
-                or not (path in {ANALYZE, AUTO_STORY, IMAGE_TOPIC} or topic or write)):
+                or not (path in {ANALYZE, AUTO_STORY, IMAGE_TOPIC, SYNOPSIS} or topic or write)):
             return await self.normal(scope, receive, send)
         try:
             headers = {key.lower(): value for key, value in scope.get('headers', [])}
@@ -309,10 +352,12 @@ class _Requests:
             if one('consent') != 'true': _deny()
             context = {'owner': self.owner}
             legacy = False
-            if path == IMAGE_TOPIC:
+            if path in {IMAGE_TOPIC, SYNOPSIS}:
                 identifier = one('request_id')
                 if not re.fullmatch(r'[a-f0-9]{32}', identifier): _deny()
                 context.update(action='image_topic', request_id=identifier)
+                if path == SYNOPSIS:
+                    context.update(action='synopsis', brief=one('brief'))
             elif path == ANALYZE or topic:
                 model, request_id = one('model'), one('request_id')
                 provider_for_model(model)

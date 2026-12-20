@@ -1,0 +1,54 @@
+{% extends 'base.html' %}
+{% block content %}
+<section class="easy-panel">
+<h1>대본 복구</h1>
+{% if not run %}
+<h2>{{ title }}</h2>
+{% for r in runs %}<p><a href="/news/script-repair/{{ r.id }}">작업 #{{ r.id }} · {{ r.options.duration }}초 대본</a> · {{ r.message }}</p>{% else %}<p>복구할 대본이 없습니다.</p>{% endfor %}
+{% else %}
+<h2>{{ run.evidence.articles[0].title }}</h2>
+<p>작업 #{{ run.id }} · {{ run.options.duration }}초</p>
+{% if error %}<p role="alert">{{ error }}</p>{% endif %}
+{% if draft %}
+<p>수정한 대본 #{{ draft.id }} 저장 완료</p>
+{% for s in draft.content.scenes %}<p>{{ loop.index }} · {{ s.narration }}</p>{% endfor %}
+<a href="/studio/shorts?draft_id={{ draft.id }}">제작실에서 대본 열기</a>
+{% if not draft.sources.original_review %}<form method="post" action="/news/script-repair/{{ run.id }}/verify">{{ csrf_field() }}
+<label><input type="checkbox" name="consent" value="true" required> 원문 검사와 필요한 경우 교정안 재검사 1회의 API 사용에 동의합니다.</label>
+<button type="submit">{{ '저장된 검사로 자동 교정' if verification_failure else '대본 원문 검사' }}</button></form>{% endif %}
+{% if verification_failure %}
+<p role="status">AI 검사 결과 · {{ verification_failure }}</p>
+<h3>원문 문장별 대조 · 무료</h3>
+<ol>{% for ref,sentence in wire.sentences.items() %}<li><strong>{{ ref }}</strong> {{ sentence }}</li>{% endfor %}</ol>
+<form method="post" data-ai-studio action="/news/script-repair/{{ run.id }}/proof">{{ csrf_field() }}
+<input type="hidden" name="signature" value="{{ signature }}">
+{% for key,line in wire.fields.items() %}<label>{{ key }} · {{ line }}<input name="passage" placeholder="근거 번호 (예: S2 S3)" required></label>{% endfor %}
+<label><input type="checkbox" required name="confirmed" value="true"> 모든 문구와 수치를 선택한 원문 문장에 대조했습니다.</label>
+<button type="submit">문장별 검토 결과 저장</button></form>
+{% endif %}
+
+
+{% else %}
+<p>{{ run.message }}</p>
+{% if run.result.editable_response is not defined %}<p>이전 버전에서 응답 본문을 보관하지 않은 작업입니다. 원문을 보고 작성한 대본을 입력하세요.</p>{% endif %}
+{% for a in run.evidence.articles %}<details><summary>{{ a.title }}</summary><p>{{ a.summary }}</p></details>{% endfor %}
+{% if structured %}
+<form method="post" data-ai-studio action="/news/script-repair/{{ run.id }}">{{ csrf_field() }}
+<input type="hidden" name="form_edit" value="true"><textarea hidden name="script">{{ value }}</textarea>
+{% for field,name in [('title','제목'),('hook','첫 문구'),('summary','요약'),('closing','마무리 문구')] %}
+<label>{{ name }}<input name="{{ field }}" value="{{ structured.get(field, '') }}"></label>
+{% endfor %}
+{% for scene in structured.scenes %}<fieldset><legend>{{ loop.index }}번 장면</legend>
+<label>길이(초)<input name="seconds" type="number" min="1" max="60" required value="{{ scene.seconds }}"></label>
+<label>내레이션<textarea name="narration" required>{{ scene.narration }}</textarea></label>
+<label>자막<input name="caption" required value="{{ scene.caption }}"></label></fieldset>{% endfor %}
+<button>수정 검사 · 무료 저장</button></form>
+{% endif %}
+<details {% if not structured %}open{% endif %}><summary>전체 응답 편집</summary>
+<form method="post" data-ai-studio action="/news/script-repair/{{ run.id }}">{{ csrf_field() }}
+<label>대본 응답 편집 (JSON)<textarea name="script" rows="18" required>{{ value }}</textarea></label>
+<button>수정 검사 · 무료 저장</button></form></details>
+{% endif %}
+{% endif %}
+<p><a href="/studio/shorts">뉴스 쇼츠 제작실</a></p>
+</section>{% endblock %}

@@ -12,16 +12,18 @@ _ACTIVE=ContextVar('posting_copy_request',default=None)
 class _AI(AuthoringAI):
     def __init__(self,owner,keys,budget,providers=None):
         self.owner=owner
-        super().__init__(keys,_Budget(budget),providers)
+        super().__init__(keys,_Budget(budget,owner.state),providers)
     def generate(self,instruction,payload,schema,options,**kwargs):
         if (_ACTIVE.get() is not self.owner or instruction!=INSTRUCTION or schema is not Suggestion
             or kwargs.get('consent') is not True or kwargs.get('image_bytes') is not None
             or kwargs.get('kind')!='script' or not kwargs.get('request_id','').startswith('posting-review:')):
+            self.last_failure={'stage':'preflight','dispatched':False,'response_received':False}
             raise CredentialError('게시 문구 검토 요청을 확인하세요.')
         return super().generate(instruction,payload,schema,options,**kwargs)
 
 class PostingCopyAccess:
     def __init__(self,app,profile,nativefactory,*,budget=None,providers=None):
+        self.state=app.state
         self.profile=_unlinked(profile)
         if self.profile!=_unlinked(app.state.config.data_dir):raise CredentialError('사용자 데이터 경로를 확인하세요.')
         native=nativefactory()

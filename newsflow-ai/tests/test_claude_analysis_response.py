@@ -29,6 +29,7 @@ from newsflow.intelligence.schema import Analysis
 from newsflow.intelligence.service import IntelligenceError, IntelligenceService
 
 RAW = "RAW_RESPONSE_MARKER_NEVER_PERSIST"
+SENT_BAD_RESPONSE = {"dispatch_state":"sent_or_unknown", "failure_code":"ai_bad_response"}
 
 
 @pytest.fixture(autouse=True)
@@ -105,7 +106,10 @@ def test_one_complete_json_object_is_accepted_with_unchanged_source_and_schema_c
     assert run.id == identifier and run.status == row.status == "success"
     assert run.result == state["payload"] and len(state["calls"]) == 1
     assert row.usage == {"prompt_tokens": 1098, "completion_tokens": 721, "search_calls": 0}
-    assert Decimal(row.reserved_usd) == Decimal('0.267000' if version == 'v1' else '0.273000')
+    # The dedicated Claude analysis allowance is 256,000 input tokens, with
+    # 1,800 or 2,200 output tokens at the test account's USD 3 / 15 rates.
+    output_limit = 2200 if version == "v2" else 1800
+    assert Decimal(row.reserved_usd) == Decimal(256000 * 3 + output_limit * 15) / 1000000
     assert not state["adapter"].last_retried
     body = state["calls"][0]
     schema = body["output_config"]["format"]["schema"]
@@ -168,7 +172,7 @@ def test_failures_keep_precise_safe_stage_and_never_retry_or_generate(state, kin
     diagnostic = {"failure_reason": reason}
     if reason in {"result_json", "response_text"}:
         diagnostic["stop_reason"] = "end_turn"
-    assert run.result == {"analysis_failure": diagnostic}
+    assert run.result == {**SENT_BAD_RESPONSE, "analysis_failure": diagnostic}
     assert run.status == row.status == "failed" and row.usage["completion_tokens"] == 721
     assert row.estimated_usd is not None and RAW not in json.dumps(run.result) + run.message
     assert len(state["calls"]) == 1 and not state["adapter"].last_retried
@@ -187,7 +191,7 @@ def test_incomplete_or_refused_response_is_not_continued(state, stop_reason, exp
     failure = {"failure_reason": "incomplete_response"}
     if expected is not None:
         failure["stop_reason"] = expected
-    assert run.result == {"analysis_failure": failure, **({"output_limit": {"stop_reason": "max_tokens"}}
+    assert run.result == {**SENT_BAD_RESPONSE, "analysis_failure": failure, **({"output_limit": {"stop_reason": "max_tokens"}}
                                                         if stop_reason == "max_tokens" else {})}
     assert row.status == "failed" and len(state["calls"]) == 1
     assert RAW not in json.dumps(run.result) + run.message
@@ -200,7 +204,7 @@ def test_missing_usage_still_records_parser_stage_and_keeps_unknown_cost_block(s
         analyze(state)
     run, row = latest(state)
     assert row.status == "unknown" and row.estimated_usd is None
-    assert run.result == {"analysis_failure": {"failure_reason": "result_json", "stop_reason": "end_turn"}}
+    assert run.result == {**SENT_BAD_RESPONSE, "analysis_failure": {"failure_reason": "result_json", "stop_reason": "end_turn"}}
     with pytest.raises(APISettingsError, match="결과 불명"):
         reserve(state["budget"], state["store"], "another:analysis")
     assert len(state["calls"]) == 1

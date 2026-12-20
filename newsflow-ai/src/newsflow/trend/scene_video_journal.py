@@ -143,6 +143,17 @@ class SceneVideoJournal:
                 raise ValueError('새 공급사 견적이 확인한 장면 금액을 초과합니다.')
             if reserved + cost > _money(data['limit']):
                 raise ValueError('영상 견적이 작업당 남은 한도를 초과합니다.')
+            if 'video_url' in payload:
+                from .seedance_extend import MODEL
+                source = (scene.get('frame_receipt') or {}).get('clip_sha256')
+                if (position < 1 or plan['scenes'][position]['connection'] != 'continue'
+                        or not source or data['scenes'][position-1].get('state') != 'downloaded'
+                        or data['scenes'][position-1].get('sha256') != source):
+                    raise ValueError('연장할 앞 장면이 확정되지 않았습니다.')
+                scene.update(effective_model=MODEL,extension_source_sha256=source)
+            else:
+                scene.pop('effective_model',None)
+                scene.pop('extension_source_sha256',None)
             quoted_at = self.clock()
             if not isinstance(quoted_at, (int, float)) or not math.isfinite(quoted_at):
                 raise ValueError('영상 견적 시각을 확인하세요.')
@@ -175,6 +186,9 @@ class SceneVideoJournal:
                     or not isinstance(quoted, (int, float)) or not math.isfinite(quoted)
                     or not 0 <= now - quoted <= 900):
                 raise ValueError('영상 견적이 달라졌거나 이미 요청한 장면입니다.')
+            if scene.get('attempts'):
+                from .scene_inspection import check_corrective_call_limit
+                check_corrective_call_limit(session,identifier,position,'video')
             scene['state'] = 'submitting'
             row.value = json.dumps(data)
             return deepcopy(scene)
@@ -267,3 +281,11 @@ class SceneVideoJournal:
                 scene.update(filename=filename, sha256=sha256)
             row.value = json.dumps(data)
             return deepcopy(scene)
+
+
+def prepare_retake(row, position):
+    """Preserve the submitted clip and its charges before allocating a new request."""
+    attempts = [*row.get('attempts', []), {k:v for k,v in row.items() if k != 'attempts'}]
+    retained = {k:row[k] for k in ('approved_quote_max','recovered_movement') if k in row}
+    row.clear()
+    row.update(position=position, state='pending', attempts=attempts, **retained)

@@ -169,10 +169,12 @@ def test_stale_character_revision_and_legacy_forms_never_create(gui):
 def test_regeneration_routes_require_explicit_quote_and_generation_approval(gui):
     calls=[]
     class Service:
-        def prepare_regeneration(self,job,position,*,consent=False):
+        def prepare_regeneration(self,job,position,*,consent=False,cost_confirmation_only=False):
+            assert cost_confirmation_only is True
             if not consent:raise CharacterError('consent')
             calls.append(('quote',job,position))
-        def regenerate_scenes(self,job,*,consent=False,quote_hash=''):
+        def regenerate_scenes(self,job,*,consent=False,quote_hash='',cost_confirmation_only=False):
+            assert cost_confirmation_only is True
             if not consent or quote_hash!='b'*64:raise CharacterError('blocked')
             calls.append(('generate',job,quote_hash))
         def cancel_regeneration(self,job,*,quote_hash=''):

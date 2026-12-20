@@ -17,7 +17,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from pydantic import SecretStr
 
-from .platforms import PlatformBlocked
+from .platforms import PlatformBlocked, TIKTOK_UPLOAD_HOSTS
 from .service import PublishingError
 
 
@@ -56,7 +56,7 @@ def allowed_request(platform: str, method: str, url: str) -> tuple[str, str]:
                     "/v2/post/publish/status/fetch/",
                     "/v2/video/query/",
                 }
-            ) or (host == "open-upload.tiktokapis.com" and method == "PUT" and path == "/video/")
+            ) or (host in TIKTOK_UPLOAD_HOSTS and method == "PUT" and path in {"/video/","/upload/"})
         elif platform in {"facebook", "instagram"}:
             allowed = (
                 host == "graph.facebook.com"
@@ -89,14 +89,14 @@ def allowed_request(platform: str, method: str, url: str) -> tuple[str, str]:
 
 
 class OfficialHTTPS:
-    def __init__(self, platform: str, token: SecretStr, *, synthetic_connection: Callable | None = None):
+    def __init__(self, platform: str, token: SecretStr, *, synthetic_connection: Callable | None = None, tiktok_direct: bool = False):
         if platform not in {"youtube", "instagram", "facebook", "tiktok"}:
             raise ValueError("Unsupported platform")
         if synthetic_connection is not None:
             if not token.get_secret_value().startswith("nf-synthetic-"):
                 raise PlatformBlocked("합성 HTTP 검증에는 합성 자격 증명만 사용할 수 있습니다.")
             self.factory = synthetic_connection
-        elif not production_activation():
+        elif not (platform == "tiktok" and tiktok_direct) and not production_activation():
             raise PlatformBlocked("공식 HTTPS 전송의 운영 활성화는 별도 코드 검토 전까지 차단됩니다.")
         else:
             self.factory = http.client.HTTPSConnection
@@ -122,7 +122,7 @@ class OfficialHTTPS:
             raise PublishingError("요청 크기·형식을 확인하세요.")
         authorization = "OAuth " if host == "rupload.facebook.com" else "Bearer "
         outgoing = {"Content-Type": "application/json", **supplied}
-        if host != "open-upload.tiktokapis.com":
+        if host not in TIKTOK_UPLOAD_HOSTS:
             outgoing["Authorization"] = authorization + self._token.get_secret_value()
         outgoing["Content-Length"] = (
             str(len(metadata))
@@ -154,6 +154,12 @@ class OfficialHTTPS:
                 connection.send(metadata)
             response = connection.getresponse()
             # Never follow redirects; never retry 408, 429, 5xx or ambiguous submits.
+            if self.platform == "tiktok" and host == "open.tiktokapis.com" and response.status in (400,401,403,429):
+                try:
+                    detail = json.loads(response.read(65536)).get("error",{}).get("code","")
+                except (ValueError, AttributeError):
+                    detail = ""
+                return {"error":{"code": detail or "rejected"}}
             if not 200 <= response.status < 300:
                 raise ValueError
             body = response.read(2 * 1024 * 1024 + 1)

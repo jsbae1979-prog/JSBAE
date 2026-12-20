@@ -197,6 +197,11 @@ class TrendShortsAdapter:
                 selection_evidence = {'version': 1, 'video_id': ideas['video_id'], 'ideas': ideas['ideas'],
                                       'selected_topic': ideas['selected_topic'], 'candidates': bundle.model_dump(),
                                       'selected_candidate': chosen.id}
+                if context.get('editorial_brief'):
+                    from .editorial_recovery import EditorialBrief
+                    brief = EditorialBrief.model_validate(context['editorial_brief'])
+                    brief.check_story(story)
+                    selection_evidence['editorial_brief'] = brief.model_dump()
                 if self.policy.get('independent_review_enabled') is True:
                     selection_evidence['independent_review'] = review['review']
                     selection_evidence['selection_method'] = review.get('selection_method', 'independent_review')
@@ -222,7 +227,9 @@ class TrendShortsAdapter:
             if self.policy.get('narration_enabled') is False:
                 save_options['narration_enabled'] = False
             if self.policy.get('narration_voice_id'):
-                save_options['narration_voice_id'] = self.policy['narration_voice_id']
+                from .narrator import select_narrator
+                save_options['narration_voice_id'] = select_narrator(
+                    story, self.policy.get('narrator_choices', {}), self.policy['narration_voice_id'])
             if artifacts.get('reference_analysis') is not None:
                 save_options['reference_analysis'] = artifacts['reference_analysis']
             if selection_evidence is not None:

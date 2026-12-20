@@ -96,6 +96,11 @@ def api_news_contract(evidence: dict, mode: str, duration: int | None = None, *,
         scene_count = 3 if assessment["mode"] == "QUICK" else 4
         sentence_limits = ([1] * scene_count if profile.enabled else
                            [2, *([1] * (scene_count - 2)), 2])
+        viewer_ending = selected == 'v2' and bool(evidence.get('original_source_version'))
+        if viewer_ending:
+            # Allow the audience's question and its answer to use separate breaths.
+            sentence_limits[-2:] = [2, 2]
+            contract['viewer_ending'] = True
         sentences = (sum(sentence_limits) if selected == 'v2' else
                      scene_count if profile.enabled else scene_count * 2)
         pause_seconds = (SENTENCE_PAUSE_SECONDS * sentences
@@ -132,6 +137,9 @@ def api_news_contract(evidence: dict, mode: str, duration: int | None = None, *,
             remaining = duration - seconds[0]
             seconds.extend([remaining // (scene_count - 1)] * (scene_count - 1))
             seconds[-1] += duration - sum(seconds)
+            if viewer_ending and scene_count == 4 and seconds[1] >= 5:
+                seconds[1] -= 1
+                seconds[-1] += 1
             contract['scene_narration_budgets'] = [
                 {'scene': i, **narration_budget(sec, limit, **speech,
                                               speed=profile.speed if profile.enabled else 1, timing_ratio=ratio)}
@@ -152,6 +160,13 @@ def api_news_contract(evidence: dict, mode: str, duration: int | None = None, *,
                 '두 문장도 분량 예산에 포함합니다. 장면별 초와 발화 단위 예산을 사용하고, '
                 '초 배정을 바꾸면 같은 추정식으로 예산을 다시 계산하세요. 의미 장면끼리 설명을 반복하지 마세요.'
             )
+            if viewer_ending:
+                contract['spoken_boundaries'] += (
+                    ' 첫 제목은 3초 안에 전달하고, 음성이 길면 첫 장면에만 최대 5초까지 배정할 수 있습니다. '
+                    '마지막 두 장면은 당사자가 궁금해할 점과 사실에 근거한 답을 연결하세요. '
+                    '숫자와 약어를 실제 발음으로 읽고 문장 사이 쉼과 마지막 안내를 들을 여유까지 고려해 '
+                    '장면 시간을 배분하세요. 분량이 넘치면 부수 정보를 줄이세요.'
+                )
     return contract
 
 
@@ -206,6 +221,18 @@ def explainer_findings(content: dict, evidence: dict, *, speech: dict | None = N
         # Informational review items keep these editorial checks soft, including when review is skipped.
         result.append({'code': code, 'level': 'info', 'kind': 'composition_warning', 'message': message})
 
+    if evidence.get("original_source_version") and evidence.get("curation_contract"):
+        # Exact sentence reuse is an editorial signal. Short shared names and terms are normal.
+        bodies = [re.sub(r"\s+", " ", str(article.get("summary") or "")).strip()
+                  for article in evidence.get("articles", [])]
+        seen = set()
+        for index, scene in enumerate(content["scenes"], 1):
+            spoken = re.sub(r"\s+", " ", str(scene.get("narration") or "")).strip()
+            if scene.get("role") == "meaning" and len(spoken) >= 16 and (
+                    spoken in seen or any(spoken in body for body in bodies)):
+                note("explainer_repeated_copy",
+                     f"{index}번 해설이 원문이나 앞 장면의 문장과 같습니다. 이 사실이 시청자에게 어떤 의미인지 풀어주세요.")
+            seen.add(spoken)
     if roles != expected:
         note('explainer_roles', '해석형 장면 역할·순서가 권장 구성과 다릅니다. 사실·의미·확인할 일을 검토하세요.')
     fact = sum(scene['seconds'] for scene in content['scenes'] if scene.get('role') == 'fact')
@@ -237,6 +264,8 @@ def _narration_length_findings(content: dict, evidence: dict, *, speech: dict | 
         # Editing scene seconds recalculates the ceiling without changing voice,
         # stored narration or the old contract's original planning suggestion.
         sentences = 1 if profile.enabled or 0 < i < len(scenes) - 1 else 2
+        if contract.get('viewer_ending') and i >= len(scenes) - 2:
+            sentences = 2
         budget = narration_budget(scene['seconds'], sentences, rate=speech.get('rate', 0),
                                   pause_ms=speech.get('pause_ms', 250), speed=profile.speed if profile.enabled else 1,
                                   timing_ratio=timing_ratio)

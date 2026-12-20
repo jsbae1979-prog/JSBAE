@@ -82,6 +82,12 @@ class ImageFirstTrendVideoStages(TrendVideoStages):
             if cast_reserves:
                 visual=plan['story']['scenes'][position]['visual']
                 count=max(count,min(2,sum(_mentions(character['name'],visual) for character in cast_plan['characters'])))
+            if scene.get('prop_source_position') is not None and context.get('audio_first_enabled') is True:
+                count = min(2, count + 1)
+            if (context.get('audio_first_enabled') is True and position > 0 and plan['directions']['scenes'][position]['set_id']
+                    == plan['directions']['scenes'][position-1]['set_id'] and plan['story']['scenes'][position].get('location_link')
+                    not in ('time_jump', 'new_place')):
+                count = 2
             reserves.append(str(estimate(selection, scene['image_prompt'] + identity_allowance,
                                          now=time.time(), reference_count=count)['reserveUsd']))
         images = sum((amount(value) for value in reserves), Decimal(0))
@@ -99,6 +105,7 @@ class ImageFirstTrendVideoStages(TrendVideoStages):
                           else Decimal(0))
         if remaining - images - cast_total - speech_reserve <= 0:
             speech_reserve = Decimal(0)  # Optional review must not prevent production.
+        from newsflow.trend.generated_visual_review import REVIEW_OUTPUT_TOKENS
         visual_review_reserve = Decimal(0)
         if context.get('audio_first_enabled') is True:
             try:
@@ -107,11 +114,21 @@ class ImageFirstTrendVideoStages(TrendVideoStages):
                 settings = read_api_settings(self.sessions, self.policy['analysis_provider'])
                 if settings.approved and settings.model == self.policy['analysis_model']:
                     visual_review_reserve = APIBudgetService._cost(
-                        {'prompt_tokens':MAX_REQUEST_BYTES,'completion_tokens':1200,'search_calls':0}, _prices(settings))
+                        {'prompt_tokens':MAX_REQUEST_BYTES,'completion_tokens':REVIEW_OUTPUT_TOKENS,'search_calls':0}, _prices(settings))
             except Exception:
                 visual_review_reserve = Decimal(0)
-        if remaining - images - cast_total - speech_reserve - visual_review_reserve <= 0:
-            visual_review_reserve = Decimal(0)
+        inspections = {}
+        if context.get('audio_first_enabled') is True:
+            if visual_review_reserve <= 0:
+                raise WorkflowError('선택한 분석 모델의 장면 검사 비용을 확인하세요.')
+            # Two inspections per scene, and at most one corrected still and retake.
+            unit = visual_review_reserve
+            visual_review_reserve = unit * (2 * len(plan['scenes']) + 2)
+            repair_image = estimate(selection, '🎬'*4000, now=time.time(), reference_count=2)['reserveUsd']
+            images += amount(repair_image)
+            inspections = {'scene_inspection_version': 1, 'motion_detail_enabled': True, 'shooting_preflight': True,
+                           'spatial_preflight': True, 'scene_inspection_unit_usd': str(unit),
+                           'scene_repair_image_usd': str(repair_image)}
         video_cap = remaining - images - cast_total - speech_reserve - visual_review_reserve
         if images <= 0 or video_cap <= 0:
             raise WorkflowError('장면 이미지와 영상의 작업당 한도를 확인하세요.')
@@ -129,8 +146,9 @@ class ImageFirstTrendVideoStages(TrendVideoStages):
                 'image_reserves': reserves, 'image_reserve_usd': str(images),
                 'cast_reference_reserves': cast_reserves, 'cast_reference_limit': str(cast_total),
                 'video_reserve_usd': str(video_cap), 'speech_review_reserve_usd': str(speech_reserve),
+                'visual_review_output_tokens': REVIEW_OUTPUT_TOKENS,
                 'visual_review_reserve_usd': str(visual_review_reserve),
-                'total': str(remaining)}
+                'total': str(remaining), **inspections}
 
     def prepare_narration(self, context, request_id):
         from bat_distribution.scheduled_trend_narration import prepare_narration
@@ -193,7 +211,7 @@ class ImageFirstTrendVideoStages(TrendVideoStages):
                     review_generated_dialogue(self.access.app, self.run_id, plan_id)
                 except Exception:
                     pass
-            if 'visual_review_reserve_usd' in prepared:
+            if 'visual_review_reserve_usd' in prepared and not prepared.get('scene_inspection_version'):
                 try:
                     from bat_distribution.scheduled_generated_visual_review import review_generated_visuals
                     review_generated_visuals(self.access.app, self.run_id, plan_id)
@@ -201,6 +219,6 @@ class ImageFirstTrendVideoStages(TrendVideoStages):
                     pass
             attached = attach_clips(self.access.app, self.run_id, plan_id)
             start_composition(self.access.app, self.run_id, plan_id, attached['revision'])
-        elif result['state'] not in {'waiting_image_slot','image_ready', 'submitted', 'downloaded', 'running'}:
+        elif result['state'] not in {'repair_queued','waiting_image_slot','image_ready', 'submitted', 'downloaded', 'running'}:
             raise WorkflowError('영상 장면 생성 상태를 확인하세요.')
         return {'status': 'running'}

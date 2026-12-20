@@ -2,7 +2,7 @@ from datetime import datetime,timezone
 from copy import deepcopy
 import pytest
 from newsflow.creation.catalog import DEFAULTS, IMAGE_MODELS
-from newsflow.creation.image_pricing import estimate,output_tokens,usage_cost,VALID_UNTIL
+from newsflow.creation.image_pricing import estimate,output_tokens,usage_cost
 from newsflow.publishing.service import PublishingError
 
 NOW=datetime(2026,11,1,tzinfo=timezone.utc).timestamp()
@@ -25,8 +25,10 @@ def test_published_calculator_square_low_example():
 def test_prompt_limits(prompt):
     with pytest.raises(PublishingError):estimate(DEFAULTS['image'],prompt,now=NOW)
 
-def test_expired_rates_block_estimate():
-    with pytest.raises(PublishingError):estimate(DEFAULTS['image'],'news',now=VALID_UNTIL)
+def test_rate_table_start_and_later_estimates():
+    with pytest.raises(PublishingError):estimate(DEFAULTS['image'],'news',now=NOW-1)
+    later=datetime(2027,1,1,tzinfo=timezone.utc).timestamp()
+    assert estimate(DEFAULTS['image'],'news',now=later)==estimate(DEFAULTS['image'],'news',now=NOW)
 
 def test_usage_cost_never_infers_zero_from_unknown_or_invalid():
     assert usage_cost(None) is None

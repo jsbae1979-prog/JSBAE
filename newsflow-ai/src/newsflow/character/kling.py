@@ -13,7 +13,7 @@ from pathlib import Path
 from PIL import Image, ImageOps
 from newsflow.intelligence.api_providers import API_MODELS
 from .schema import CharacterError
-from .higgsfield_client import HiggsfieldVideoClient, amount, reference_bytes
+from .higgsfield_client import HiggsfieldVideoClient, amount, described_rates, reference_bytes
 from newsflow.video.ai.download import safe_url
 
 K3 = 'kling-video/v3.0/std/image-to-video'
@@ -254,6 +254,43 @@ class KlingClient(HiggsfieldVideoClient):
             try:
                 return str(amount(response['usd']))
             except (ValueError, CharacterError):
+                raise QuoteFormatError(response) from None
+        if self.model == O3:
+            contract = (
+                "Standard self-serve rates in USD per second of output video: "
+                "| Tier | Audio off | Audio on | | --- | --- | --- | "
+                "| Standard (720p, mode=std) | $RATE | $RATE | "
+                "| Pro (1080p, mode=pro) | $RATE | $RATE | "
+                "Select audio with sound=off or sound=on. "
+                "Total price = selected rate × output duration in seconds. "
+                "For explicit multi-shot requests, output duration is the sum of the shot durations. "
+                "Applicable customer discounts are reflected in the pricing API."
+            )
+            seconds, mode, sound = payload.get('duration'), payload.get('mode'), payload.get('sound')
+            multi = payload.get('multi_shots', False)
+            if (type(seconds) is not int or not 3 <= seconds <= 15 or mode not in ('std','pro')
+                    or sound not in ('on','off') or type(multi) is not bool
+                    or (multi and not valid_multishot(payload)) or (not multi and 'multi_prompt' in payload)
+                    or set(payload) - {'duration','prompt','mode','sound','aspect_ratio','first_frame_url',
+                                       'last_frame_url','image_urls','multi_prompt','multi_shots','shot_type'}):
+                raise QuoteFormatError(response)
+            if 'image_urls' in payload:
+                images = payload['image_urls']
+                if (not isinstance(images, list) or not images or 'first_frame_url' in payload
+                        or 'last_frame_url' in payload
+                        or not all(isinstance(ref, str) and ref.startswith('https://') for ref in images)):
+                    raise QuoteFormatError(response)
+            elif not (isinstance(payload.get('first_frame_url'), str) and payload['first_frame_url'].startswith('https://')):
+                raise QuoteFormatError(response)
+            if 'last_frame_url' in payload and not (
+                isinstance(payload['last_frame_url'], str) and payload['last_frame_url'].startswith('https://')
+            ):
+                raise QuoteFormatError(response)
+            try:
+                rates = described_rates(response, contract)
+                idx = (2 if mode == 'pro' else 0) + (1 if sound == 'on' else 0)
+                return str(amount(rates[idx] * seconds))
+            except CharacterError:
                 raise QuoteFormatError(response) from None
         # Higgsfield can return a price description instead of a numeric quote.
         # Only accept the exact per-second 720p contract and supported model;

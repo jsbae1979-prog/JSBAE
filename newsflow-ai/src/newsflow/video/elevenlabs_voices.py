@@ -266,7 +266,9 @@ class ElevenLabsVoices:
         return next((v for v in self.cached()["voices"] if v["voice_id"] == voice_id), None)
 
     def sample_path(self, voice_id):
-        voice = self.voice(voice_id)
+        return self.cached_sample_path(self.voice(voice_id))
+
+    def cached_sample_path(self, voice):
         if not voice or not sample_url(voice.get("preview_url")):
             raise TTSError("이 음성은 지원되는 공개 샘플이 없습니다. 음성 생성은 실행하지 않았습니다.")
         return self.root / "previews" / (hashlib.sha256(voice["preview_url"].encode()).hexdigest() + ".mp3")

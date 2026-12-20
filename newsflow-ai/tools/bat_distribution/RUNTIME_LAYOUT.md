@@ -46,9 +46,17 @@ NewsFlowAI/
     site-packages/         # 잠근 Windows 3.14.7 의존성, .pyd/pywin32 포함
   tools/ffmpeg.exe
   tools/ffprobe.exe
+  tools/caption-alignment/  # Whisper·VAD 실행 파일, CPU DLL, 한국어 지원 모델과 라이선스
   licenses/                # Python·의존성·FFmpeg 고지/대응 소스 안내
   README.txt
 ```
+
+캐릭터 쇼츠의 발화 검수는 FFmpeg와 같은 설치 폴더에서 음성 인식 도구를 찾는다.
+배포 조립 시 `media/caption-alignment`에 검증된 실행 파일·모델·라이선스를 넣는다.
+필수 자료와 해시는 `bundle_assembly.CAPTION_HASHES`에서 확인할 수 있다.
+Windows x64에서 사용하는 CPU 바이너리는 Visual C++ v14 런타임 및 OpenMP DLL을 사용한다.
+새 PC 검수에는 Whisper와 VAD로 실제 음성 구간을 인식하는 시험이 포함된다.
+[Microsoft Visual C++ v14 x64 런타임 안내](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)
 
 현재12개 샘플은 권리 미확인이므로 외부 전달 목록은 빈 상태로 둔다.
 `samples/`나 제품 내부 samples 디렉터리를 ZIP manifest에서 거부한다.

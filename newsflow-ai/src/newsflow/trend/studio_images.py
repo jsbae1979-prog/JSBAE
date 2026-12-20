@@ -37,6 +37,18 @@ class StudioSceneImages:
         if not re.fullmatch(r'[a-f0-9]{32}', str(request_id)):
             raise ValueError('장면 요청을 확인하세요.')
         run_id = self.submit_scoped(identifier, request_id)
+        return {'state': 'success', **self._receipt(identifier, run_id)}
+
+    def saved_result(self, identifier, prompt, selection):
+        draft = self.studio.get(identifier)
+        if (draft.options.get('purpose') != 'trend_scene' or draft.result.get('prompt') != prompt
+                or check_snapshot(draft.options.get('selection'), 'image') != selection
+                or (self.validate_reference and not self.validate_reference(draft))):
+            raise ValueError('저장된 장면 이미지가 요청과 다릅니다.')
+        output = self.studio.output(identifier)
+        return self._receipt(identifier, output.id if output else None)
+
+    def _receipt(self, identifier, run_id):
         output = self.studio.output(identifier)
         if (type(run_id) is not int or run_id < 1 or not output or output.id != run_id
                 or output.status != 'success' or output.options.get('draft_id') != identifier):
@@ -49,4 +61,4 @@ class StudioSceneImages:
         digest = hashlib.sha256(self.studio.asset(asset).read_bytes()).hexdigest()
         if asset != 'studio-' + digest + '.png':
             raise ValueError('이미지 파일을 확인하지 못했습니다.')
-        return {'state': 'success', 'asset': asset, 'sha256': digest, 'run_id': run_id}
+        return {'asset': asset, 'sha256': digest, 'run_id': run_id}

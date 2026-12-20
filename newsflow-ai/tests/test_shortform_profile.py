@@ -17,7 +17,7 @@ from newsflow.intelligence.service import IntelligenceError, IntelligenceService
 from newsflow.shortform import Shortform, allowed_duration, frozen, read, save, validate_script
 from newsflow.video.engine import FFmpegAdapter, RenderError, RenderPlan, ScenePlan, prepare_audio
 from newsflow.video.service import VideoCoordinator
-from newsflow.video.shortform_visuals import CAPTION_BOX, caption_chunks, write_captions
+from newsflow.video.shortform_visuals import CAPTION_BOX, caption_chunks, choose_caption_y, write_captions
 from newsflow.video.tts import FakeTTS
 
 
@@ -101,12 +101,12 @@ def test_safe_caption_layout_and_ass_escape(tmp_path, monkeypatch):
     draw = ImageDraw.Draw(Image.new("RGB", (1, 1)))
     selected = ImageFont.truetype(str(font), 72)
     left, top, right, bottom = CAPTION_BOX
-    assert top >= 1920*.35 and bottom <= 1920*.65 and right <= 1080*.85
+    assert top >= 1920*.60 and bottom <= 1920*.82 and right <= 1080*.85
     assert all(draw.textlength(line, font=selected) <= right-left for c in chunks for line in c["lines"])
     target = tmp_path / "caption.ass"
     write_captions(target, cues, font, 72)
     ass = target.read_text("utf-8-sig")
-    assert r"\pos(495,960)" in ass and r"\pos(0,0)" not in ass
+    assert rf"\pos(495,{choose_caption_y([])})" in ass and r"\pos(0,0)" not in ass
     assert r"\c&H00D7FF&" in ass and chunks[-1]["end_ms"] == 6000
 
 

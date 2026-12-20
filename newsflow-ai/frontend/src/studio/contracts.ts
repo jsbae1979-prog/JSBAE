@@ -11,6 +11,7 @@ export type View = {
   collections: Record<string, Item[]>;
   catalog: Item;
   projects?: Item[];
+  characterStudioPending?: boolean;
   publishedProjects?: Item[];
   services?: Item[];
   settings?: Record<string, string>;
@@ -248,9 +249,13 @@ export function label(key: string) {
   return labels[key] ?? key.replaceAll("_", " ");
 }
 export function safeMedia(url: unknown) {
+  if (typeof url==="string" && /^\/api\/studio\/video-covers\/(?:news-[1-9]\d*|(?:studio|character)-[a-f0-9]{32})\/cover-[a-f0-9]{64}\.jpg$/.test(url)) return url;
+  if (typeof url === "string" && /^\/api\/character-studio\/projects\/[a-f0-9]{32}\/assets\/cover-[a-f0-9]{64}\.jpg$/.test(url)) return url;
+  if (typeof url === "string" && (/^\/api\/character-studio\/projects\/[a-f0-9]{32}\/assets\/final-[1-9][0-9]*\.mp4$/.test(url)
+      || /^\/image-studio\/assets\/studio-[a-f0-9]{64}\.png$/.test(url))) return url;
   if (typeof url === "string" && /^\/api\/feed-batches\/[1-9][0-9]*\/items\/[1-3]\/file\?attempt=[1-9][0-9]{0,5}(?:&v=[a-f0-9]{64})?$/.test(url)) return url;
   return typeof url === "string" &&
-    /^\/(?:api\/feed-batches\/[1-9][0-9]*\/items\/[1-3]\/(?:file|design-file\/[1-9][0-9]*)|api\/studio\/characters\/[a-f0-9]{32}\/reference|video\/jobs\/\d+\/(?:file|thumbnail)|video\/ai\/scenes\/\d+\/clip|image-studio\/\d+\/file|image-posts\/(?:\d+|backgrounds\/\d+)\/file|character\/[a-zA-Z0-9_-]+\/(?:file|clips\/\d+)|studio\/assets\/[a-zA-Z0-9._-]+)$/.test(
+    /^\/(?:api\/feed-batches\/[1-9][0-9]*\/items\/[1-3]\/(?:file|design-file\/[1-9][0-9]*)|api\/studio\/publications\/[a-f0-9]{32}\/thumbnail|api\/studio\/characters\/[a-f0-9]{32}\/reference|video\/jobs\/\d+\/(?:file|thumbnail)|video\/ai\/scenes\/\d+\/clip|image-studio\/\d+\/file|image-posts\/(?:\d+|backgrounds\/\d+)\/file|character\/[a-zA-Z0-9_-]+\/(?:file|clips\/\d+)|studio\/assets\/[a-zA-Z0-9._-]+)$/.test(
       url,
     )
     ? url

@@ -10,12 +10,13 @@ from newsflow.db.models import ProductionSchedule, ScheduledRun
 from newsflow.scheduler.content_workflow import validate_authorization, stages_for, amount, WorkflowError
 from newsflow.trend.storage import TrendStorage
 from newsflow.trend.keyframe_journal import KeyframeJournal
+from newsflow.trend.opening_layout import still_prompt
 from newsflow.creation.catalog import snapshot
 from newsflow.creation.image_pricing import estimate
 from .studio_image_access import _REQUEST
 
 
-def trend_identity_reference(app, run_id, position):
+def trend_identity_reference(app, run_id, position, *, appearance_only=False):
     """Reuse the verified first generated scene as an identity anchor for v4 jobs."""
     with app.state.sessions() as session:
         run = session.get(ScheduledRun, run_id)
@@ -27,6 +28,31 @@ def trend_identity_reference(app, run_id, position):
         artifact['draft_id'], request_id=artifact['request_id'], expected_hash=artifact['plan_hash'])
     version = (plan.get('audio_timing') or {}).get('version')
     prepared=flow['artifacts'].get('prepare_video') or {}
+    if prepared.get('scene_inspection_version') and not appearance_only:
+        journal = KeyframeJournal(app.state.sessions).verify_plan(run_id, plan, policy['image_selection'])
+        from .scheduled_scene_inspection import previous_location
+        if previous_location(plan,position) and (journal['scenes'][position].get('opening_layout') or journal['scenes'][position].get('repair_prompt')
+                or 'LAST reference = previous shot ending.' in plan['scenes'][position]['image_prompt']):
+            from newsflow.trend.scene_inspection import last_image
+            from newsflow.trend.scene_video_journal import SceneVideoJournal
+            from .character_quote_only import _unlinked
+            video = SceneVideoJournal(app.state.sessions).read_scene(run_id,plan,position-1,
+                                                    model=policy['image_first_video_model'])
+            folder = _unlinked(app.state.config.data_dir/'trend-scene-videos'/run_id)
+            name = f'trend-{run_id}-scene-{position-1:03}.mp4'
+            if video['state'] != 'downloaded' or video['filename'] != name:
+                raise WorkflowError('직전 장면의 위치 참조를 확인하세요.')
+            raw = last_image({'path':_unlinked(folder/name),'sha256':video['sha256']},
+                             app.state.video.engine.ffmpeg, folder)
+            refs = trend_identity_reference(app,run_id,position,appearance_only=True) or []
+            # Studio stores normalized PNG bytes and binds authorization to their digest.
+            asset = app.state.image_studio.asset_bytes(raw)
+            spatial_ref = app.state.image_studio.asset(asset).read_bytes()
+            return (refs if isinstance(refs,list) else [refs])[:1] + [spatial_ref]
+    prop_source = plan['scenes'][position].get('prop_source_position') if version == 8 else None
+    if prop_source is not None and (type(prop_source) is not int or not 0 <= prop_source < position):
+        raise WorkflowError('소품 기준 장면 순서를 확인하세요.')
+    refs = []
     if version == 8 and prepared.get('cast_reference_reserves'):
         from newsflow.trend.cast_reference_plan import build as build_cast_plan
         from newsflow.trend.cast_reference_journal import CastReferenceJournal
@@ -38,15 +64,24 @@ def trend_identity_reference(app, run_id, position):
             raise WorkflowError('기준 이미지 비용 기록을 확인하세요.')
         if type(position) is not int or not 0 <= position < len(plan['scenes']):
             raise WorkflowError('참조 장면 순서를 확인하세요.')
-        visual=plan['story']['scenes'][position]['visual'];refs=[]
-        for spec,entry in zip(cast_plan['characters'],record['characters'],strict=True):
+        visual = plan['story']['scenes'][position]['visual']
+        portraits = list(zip(cast_plan['characters'], record['characters'], strict=True))
+        if prop_source is not None:
+            source_visual = plan['story']['scenes'][prop_source]['visual']
+            portraits.sort(key=lambda pair: _mentions(pair[0]['name'], source_visual))
+        animal_names = {p['name'] for p in plan['story'].get('cast') or [] if p.get('species')}
+        if animal_names:
+            portraits.sort(key=lambda pair: pair[0]['name'] not in animal_names)
+        for spec,entry in portraits:
             if not _mentions(spec['name'],visual) or entry['state']!='success':continue
             raw=app.state.image_studio.asset(entry['asset']).read_bytes();digest=sha256(raw).hexdigest()
             if digest!=entry['sha256'] or entry['asset']!='studio-'+digest+'.png':
                 raise WorkflowError('기준 이미지 무결성을 확인하세요.')
             refs.append(raw)
-            if len(refs)==2:break
-        if refs:return refs
+            if len(refs) == (1 if prop_source is not None else 2):
+                break
+        if refs and prop_source is None:
+            return refs
     if position == 0:
         return None
     if version not in (4, 5, 6, 7, 8):
@@ -54,12 +89,14 @@ def trend_identity_reference(app, run_id, position):
     if type(position) is not int or not 0 < position < len(plan['scenes']):
         raise WorkflowError('참조 장면 순서를 확인하세요.')
     journal = KeyframeJournal(app.state.sessions).verify_plan(run_id, plan, policy['image_selection'])
-    if version in (5, 6, 7, 8):
+    if prop_source is not None:
+        positions = [prop_source]
+    elif version in (5, 6, 7, 8):
         from newsflow.trend.identity_selection import choose_anchors
         positions = choose_anchors(plan, journal, position)
     else:
         positions = [0]
-    result=[]
+    result = refs
     for index in positions:
         anchor=journal['scenes'][index]
         if anchor.get('state') != 'success' or not anchor.get('asset'):
@@ -68,7 +105,8 @@ def trend_identity_reference(app, run_id, position):
         digest = sha256(raw).hexdigest()
         if digest != anchor.get('sha256') or anchor['asset'] != 'studio-' + digest + '.png':
             raise WorkflowError('참조 이미지 무결성을 확인하세요.')
-        result.append(raw)
+        if raw not in result:
+            result.append(raw)
     return (result or None) if version in (5, 6, 7, 8) else result[0]
 
 
@@ -118,7 +156,7 @@ def trend_image_step(app, run_id, position, draft_id, request_id):
                  and draft.options.get('selection') == snapshot('image', selection)
                  and draft.options.get('reference') == expected_reference
                  and (draft.options.get('references') or []) == (names if isinstance(reference, list) else [])
-                 and draft.result.get('prompt') == plan['scenes'][position]['image_prompt']
+                 and draft.result.get('prompt') == still_prompt(image,plan['scenes'][position]['image_prompt'])
                  and Decimal('0') < cost <= Decimal(image['reserve']))
     except (KeyError, IndexError, TypeError, ValueError, ArithmeticError):
         valid = False

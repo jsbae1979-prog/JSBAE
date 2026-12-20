@@ -68,6 +68,10 @@ def connected_prompts(story, settings, character, story_format=None, *, cinemati
             ('Ambient effects only: ' + (scene.sound or 'environment ambience') + '.' if settings['sound']=='on' else 'Silent video.'),
             'No dialogue, no voices, no music, no on-screen text.',
         ]
+        if settings['sound']=='on' and character.get('audible_reactions'):
+            from .reaction_audio import REACTION_CUE
+            parts[-2] = 'Ambient effects: ' + (scene.sound or 'environment ambience') + '.'
+            parts[-1] = 'No dialogue, narration, music or on-screen text. ' + REACTION_CUE
         if cinematic:
             direction = ('Readable visual storytelling: one concrete action changes the situation; show the key prop and character together. '
                          'Use the requested shot size to reveal the action and reaction; retain the same set, object placement and lighting. '

@@ -70,23 +70,91 @@ def reviewed_prior_ids(session, row, policy, rows):
             and r.reserved_usd == grant['held'] and _unknown_fingerprint(r) == grant['fingerprint']}
 
 
-def scoped_prior_ids(session, rows, request_id, provider, model, kind):
+def visual_review_request_id(run_id):
+    return uuid5(UUID(run_id), 'generated-visual-review').hex
+
+
+def completed_other_trend_requests(session, current_id, rows):
+    """Match finished, uncertain receipts to a different completed production."""
+    from sqlalchemy import select
+    candidates = {r.request_id: r.id for r in rows if r.kind == 'script' and r.status == 'unknown'
+                  and r.finished_at and not r.test_only}
+    if not candidates:
+        return set()
+    owners = session.scalars(select(ScheduledRun.id).where(
+        ScheduledRun.id != current_id, ScheduledRun.status == 'completed',
+        ScheduledRun.options['content_workflow']['mode'].as_string() == 'trend_shorts',
+        ScheduledRun.options['content_workflow']['state'].as_string() == 'completed'))
+    matched = set()
+    for owner in owners:
+        try:
+            UUID(owner)
+        except (ValueError, TypeError):
+            continue
+        ids = {authoring_request_id(owner, stage) for stage in AUTHORING_STAGES}
+        ids.add(visual_review_request_id(owner))
+        for stage in REPAIR_STAGES:
+            original = authoring_request_id(owner, stage)
+            ids.add(uuid5(UUID(original), 'schema-correction-1').hex)
+        ids.add(uuid5(UUID(authoring_request_id(owner, 'timed_review')), 'user-approved-timed-review-1').hex)
+        matched.update(candidates[key] for key in ids & candidates.keys())
+    return matched
+
+
+def scoped_authoring_run(session, request_id, provider, model, kind):
     from newsflow.db.models import ProductionSchedule
     run_id = active_trend_run.get()
     if not run_id or kind != 'script':
-        return set()
+        return None
     run = session.get(ScheduledRun, run_id)
     if not run or run.status != 'running':
-        return set()
+        return None
     policy = validate_authorization(session.get(ProductionSchedule, run.schedule_id), run)
     flow = run.options['content_workflow']
     stage = stages_for(flow)[flow['stage']]
-    if (policy['mode'] != 'trend_shorts' or stage not in AUTHORING_STAGES or flow['state'] != 'inflight'
-            or flow['request_id'] != request_id or stage_request_id(run_id, stage, flow) != request_id
-            or provider != policy['analysis_provider'] or model != policy['analysis_model']
+    if (policy['mode'] != 'trend_shorts' or provider != policy['analysis_provider'] or model != policy['analysis_model']
             or amount(flow['reserved']) > amount(policy['limit'])):
+        return None
+    if stage == 'wait_video':
+        artifacts = flow['artifacts']
+        video = artifacts.get('video', {})
+        reserve = artifacts.get('prepare_video', {}).get('visual_review_reserve_usd', '0')
+        from newsflow.trend.scene_inspection import request_key
+        prepared = artifacts.get('prepare_video', {})
+        valid_id = request_id == visual_review_request_id(run_id)
+        if prepared.get('scene_inspection_version') == 1:
+            from newsflow.db.models import AppSetting
+            phases = ('opening','result','detail') if prepared.get('motion_detail_enabled') is True else ('opening','result')
+            valid_id = (request_id in {request_key(run_id, phase, pos, attempt)
+                        for phase in phases for pos in range(len(prepared['image_reserves']))
+                        for attempt in ((0,1,2,3) if pos == 0 and (prepared.get('landmark_revision') or prepared.get('prop_prompt_corrected')) else
+                                        (0,1,2) if pos == 0 and (prepared.get('opening_layout_replanned') or
+                                                                 prepared.get('recheck_cast_prop')) else (0,1))} and session.get(AppSetting,'trend.check:'+request_id) is not None)
+            if not valid_id and session.get(AppSetting, 'trend.check:'+request_id):
+                from newsflow.trend.opening_layout import inspection_attempt
+                saved = session.get(AppSetting, 'trend.keyframes:'+run_id)
+                frames = json.loads(saved.value) if saved else {}
+                source = artifacts.get('narration_audio') or artifacts.get('scene_directions') or {}
+                if source.get('plan_hash') and frames.get('plan_hash') == source['plan_hash']:
+                    valid_id = any(
+                        frame.get('direction_refinement') and frame.get('position') == pos
+                        and request_id in {request_key(run_id, phase, pos, inspection_attempt(frame)) for phase in phases}
+                        for pos, frame in enumerate(frames['scenes']) if pos < len(prepared['image_reserves']))
+        if (flow['state'] != 'ready' or not valid_id
+                or video.get('image_first_run_id') != run_id or not 0 < amount(reserve) <= amount(flow['reserved'])):
+            return None
+    elif (stage not in AUTHORING_STAGES or flow['state'] != 'inflight'
+          or flow['request_id'] != request_id or stage_request_id(run_id, stage, flow) != request_id):
+        return None
+    return run, policy
+
+
+def scoped_prior_ids(session, rows, request_id, provider, model, kind):
+    scope = scoped_authoring_run(session, request_id, provider, model, kind)
+    if not scope:
         return set()
-    return reviewed_prior_ids(session, run, policy, rows)
+    run, policy = scope
+    return reviewed_prior_ids(session, run, policy, rows) | completed_other_trend_requests(session, run.id, rows)
 
 
 def resume_reviewed_reference(sessions, *, run_id, video_id, limit, prior_run_id, prior_request, held, consent):
@@ -111,7 +179,7 @@ def resume_reviewed_reference(sessions, *, run_id, video_id, limit, prior_run_id
                 or flow['artifacts']['reference_audio'].get('video_id') != video_id
                 or stages_for(flow)[flow['stage']] != 'reference_analysis' or flow.get('request_id') != original
                 or not ((row.status == 'interrupted' and flow['state'] == 'unknown')
-                        or (row.status == 'running' and flow.get('waiting_author') and flow['state'] == 'ready'))
+                        or (row.status in ('running', 'interrupted') and flow.get('waiting_author') and flow['state'] == 'ready'))
                 or prior_request != authoring_request_id(prior_run_id, 'timed_review')
                 or not previous or previous.status != 'unknown' or not previous.finished_at or previous.test_only
                 or previous.kind != 'script' or previous.provider != policy['analysis_provider']
@@ -541,7 +609,12 @@ class ContentWorkflow:
                     APIRequestReservation.provider == policy['analysis_provider'],
                     APIRequestReservation.status.in_(('reserved', 'unknown')))))
                 reviewed = reviewed_prior_ids(session, row, policy, pending)
-                if any(r.id not in reviewed for r in pending):
+                if snapshot['mode'] == 'trend_shorts':
+                    reviewed |= completed_other_trend_requests(session, row.id, pending)
+                blocked = [r for r in pending if r.id not in reviewed]
+                if any(r.status == 'unknown' and r.finished_at for r in blocked):
+                    return 'author_receipt_unresolved'
+                if blocked:
                     return 'waiting_author'
         context = deepcopy(snapshot)
         polled = None

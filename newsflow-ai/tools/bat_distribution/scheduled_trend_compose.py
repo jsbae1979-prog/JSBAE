@@ -34,6 +34,9 @@ def _scope(app, session, run_id, plan_id):
         valid = False
     if not valid:
         raise WorkflowError('예약된 합성 작업을 확인하세요.')
+    if flow['artifacts'].get('prepare_video', {}).get('scene_inspection_version') == 1:
+        from .scheduled_scene_inspection import require_reviewed_clips
+        require_reviewed_clips(session,run_id,flow)
     return policy, flow
 
 
@@ -81,6 +84,8 @@ def attach_clips(app, run_id, plan_id):
             raise WorkflowError('장면 소리 생성이 요청됐지만 영상에 소리 트랙이 없습니다. 저장된 장면을 확인하세요.')
         provenance = {'version': 1, 'run_id': run_id, 'plan_hash': artifact['plan_hash'],
                       'video_model': policy['image_first_video_model']}
+        if any(row.get('effective_model') for row in video_rows):
+            provenance['scene_models'] = [row.get('effective_model',policy['image_first_video_model']) for row in video_rows]
         if native_audio:
             provenance['native_audio'] = True
         from newsflow.trend.story import location_captions
@@ -100,7 +105,7 @@ def attach_clips(app, run_id, plan_id):
                          or (row.clip_meta or {}).get('sha256') != spec['sha256']))):
                 raise WorkflowError('기존 영상 장면과 합성 계획이 다릅니다.')
             if already_attached:
-                if (row.status != 'ready' or row.clip_name != spec['clip'] or row.model_path != policy['image_first_video_model']
+                if (row.status != 'ready' or row.clip_name != spec['clip'] or row.model_path != video_row.get('effective_model',policy['image_first_video_model'])
                         or row.request_id != video_row['provider_request_id']):
                     raise WorkflowError('기존 장면 연결 상태를 확인하세요.')
                 continue
@@ -108,7 +113,7 @@ def attach_clips(app, run_id, plan_id):
             row.clip_meta = {**spec['media'], 'sha256': spec['sha256'],
                              'origin': 'scheduled_image_first', 'run_id': run_id,
                              'quoted_usd': video_row['quote_usd'], 'billing_verified': False}
-            row.model_path = policy['image_first_video_model']
+            row.model_path = video_row.get('effective_model',policy['image_first_video_model'])
             row.request_id = video_row['provider_request_id']
             row.reviewed = False
             row.finished_at = row.updated_at = utcnow()

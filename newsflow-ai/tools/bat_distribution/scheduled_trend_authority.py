@@ -133,6 +133,10 @@ def trend_story_step(app, run_id, request_id, payload, *, stage='script'):
               'candidate_review': 'trend_candidate_review'}.get(stage, 'trend_story_candidates' if policy.get('creative_candidates_enabled') is True else 'trend_story')
     production_payload = production_audio_brief(payload, stage=stage,
                                                 narration_enabled=policy.get('narration_enabled') is not False)
+    if flow.get('editorial_brief') and stage in {'candidate_drafts', 'candidate_review'}:
+        from newsflow.trend.editorial_recovery import EditorialBrief
+        brief = EditorialBrief.model_validate(flow['editorial_brief'])
+        production_payload = {**production_payload, 'selected_topic': brief.subject()}
     if policy.get('art_style') and stage in {'script', 'candidate_drafts', 'scene_directions'}:
         from newsflow.trend.storage import ART_STYLES
         production_payload = {**production_payload, 'requested_rendering_style': ART_STYLES[policy['art_style']][1]}

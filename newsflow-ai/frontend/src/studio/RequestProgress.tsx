@@ -1,8 +1,10 @@
 import { useEffect, useState } from "react";
 import { LoaderCircle, CircleCheck, AlertTriangle } from "lucide-react";
 import "./request-progress.css";
+import "./analysis-review.css";
+import {openAnalysisReview} from "./analysis-review.js";
 
-type Stored = { state: string; elapsedSeconds?: number; detail?: string; runId?: number; canRetry?: boolean };
+type Stored = { state: string; elapsedSeconds?: number; elapsedMilliseconds?: number; canReviewRisk?: boolean; canReview?: boolean; detail?: string; runId?: number; canRetry?: boolean };
 export default function RequestProgress({ collectionId, label, active: submitting, onTerminal, onRetry, retrySourceRunId }: { collectionId?: number; label: string; active: boolean; onTerminal: (state: "success" | "failed") => void; onRetry: (id: number, event: React.FormEvent) => void; retrySourceRunId?: number }) {
   const [confirmRetry, setConfirmRetry] = useState(false);
   const [elapsed, setElapsed] = useState(0);
@@ -38,7 +40,7 @@ export default function RequestProgress({ collectionId, label, active: submittin
         if (active) {
           setStored(value); setReachable(true); setChecked(new Date().toLocaleTimeString("ko-KR"));
           terminal = ["success", "failed"].includes(value.state);
-          if (terminal) onTerminal(value.state);
+          if (terminal) { onTerminal(value.state); window.dispatchEvent(new Event("newsflow-analysis-finished")); }
         }
       } catch {
         if (active) setReachable(false);
@@ -62,12 +64,15 @@ export default function RequestProgress({ collectionId, label, active: submittin
     role="status" aria-label="요청 진행 상태" aria-live="polite">
     <div className="request-progress-heading">
       {state === "success" ? <CircleCheck size={22}/> : terminal || uncertain ? <AlertTriangle size={22}/> : <LoaderCircle className="spin" size={22}/>}
-      <strong>{title}</strong><span aria-live="off">{Math.floor(seconds / 60)}분 {String(seconds % 60).padStart(2, "0")}초</span>
+      <strong>{title}</strong><span aria-live="off">{terminal && seconds === 0 && stored?.elapsedMilliseconds != null ? stored.elapsedMilliseconds + "ms" : <>{Math.floor(seconds / 60)}분 {String(seconds % 60).padStart(2, "0")}초</>}</span>
     </div>
     {!terminal && !uncertain && <progress aria-label="응답 대기 중"/>}
     <p>{state === "failed" ? stored?.detail : state === "success" ? "결과를 저장했습니다. 화면에 반영하는 중입니다." :
       uncertain ? "완료 여부를 확인 중입니다. 새 생성 요청은 보내지 않습니다." :
       state === "running" ? "서버에서 요청을 처리하고 있습니다. AI 응답을 기다려 주세요." : "요청 응답을 기다리고 있습니다."}</p>
+    {state === "failed" && stored?.canReview && stored.runId && <button type="button"
+      onClick={event => openAnalysisReview(stored.runId!, event.currentTarget)}>저장된 응답 검토·수정하기</button>}
+    {state === "failed" && stored?.canReviewRisk && <a href="/news/curation/request-review">미확정 요청·비용 확인</a>}
     {!submitting && state === "failed" && stored?.canRetry && stored.runId && <div className="analysis-retry">
       {confirmRetry ? <>
         <strong>같은 기사로 다시 분석할까요?</strong>

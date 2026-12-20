@@ -76,6 +76,23 @@ def check_prompt(prompt: str) -> str:
     return text
 
 
-def provider_prompt(prompt: str) -> str:
+OPENING_HEADLINE = "Design one Korean opening headline."
+
+
+def provider_prompt(prompt: str, *, opening: bool = False, clip_timing=None) -> str:
     """The exact text sent to a provider: the checked user prompt plus the style guard."""
-    return f"{check_prompt(prompt)}\n\n{STYLE_GUARD}"
+    text = check_prompt(prompt)
+    guard = STYLE_GUARD
+    if opening and text.startswith(OPENING_HEADLINE):
+        if clip_timing:
+            from ..news_headline import read_brief, timing
+            spec = read_brief(text)
+            if spec:
+                planned_seconds, supplied_seconds = clip_timing
+                start, end = timing(spec, planned_seconds)
+                scale = supplied_seconds / planned_seconds
+                text = text.replace(f"Fade {spec['fade_start']:.2f}-{spec['fade_end']:.2f}s.",
+                                    f"Fade from {start*scale:.2f}s to fully gone at {end*scale:.2f}s in this source clip.")
+        guard = guard.replace("logos, or on-screen text", "logos or text other than the opening headline")
+        guard = guard.replace("no on-screen text", "no text other than the opening headline")
+    return f"{text}\n\n{guard}"

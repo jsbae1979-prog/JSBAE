@@ -91,6 +91,202 @@ def test_direct_needs_no_storage_and_only_sends_selected_target(env, kind, platf
     assert media["path"].read_bytes() == raw
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("terminal", ["FINISHED", "ERROR", "EXPIRED"])
+def test_reel_active_container_after_rejection_is_check_only(env, legacy, terminal):
+    p, key, _, calls, _ = make(env, "video")
+    statuses = iter(("IN_PROGRESS", "IN_PROGRESS", terminal))
+    def transport(method, url, headers, body):
+        calls.append((method, url))
+        if method == "GET":
+            assert "/901?" in url
+            return 200, json.dumps({"status_code": next(statuses)}).encode()
+        if "rupload.facebook.com" in url:
+            return 400, b'{"error": {}}'
+        return 200, b'{"id":"901"}'
+    p.graph.transport = transport
+    if legacy:
+        p._set(key, "upload_failed", container_id="901", error_code="rejected")
+    result = p.send(key, consent=True, retry=legacy)
+    assert result["state"] == "upload_unknown" and result["canCheck"] and not result["canRetry"]
+    with pytest.raises(MetaError):
+        p.send(key, consent=True, retry=True)
+    assert p.check(key)["state"] == "upload_unknown"
+    result = p.check(key)
+    assert result["state"] == ("ready" if terminal == "FINISHED" else "upload_failed")
+    assert result["canRetry"] == (terminal != "FINISHED")
+    assert [method for method, _ in calls] == ([] if legacy else ["POST", "POST"]) + ["GET"] * 3
+
+
+def empty_reel():
+    return {"id": "901", "status_code": "IN_PROGRESS", "video_status": {
+        "uploading_phase": {"status": "error", "bytes_transferred": 0, "source_file_size": 0,
+                            "errors": [{"code": 1363008}]},
+        "processing_phase": {"status": "error"}}}
+
+
+def reel_transport(p, calls, statuses, *, first=400, second=200):
+    statuses = iter(statuses)
+    uploads = iter([first, second])
+
+    def transport(method, url, headers, body):
+        calls.append((method, url, headers, body))
+        if method == "GET":
+            return 200, json.dumps(next(statuses)).encode()
+        if "rupload.facebook.com" in url:
+            code = next(uploads)
+            if code == 0:
+                raise TimeoutError()
+            if code == -1:
+                raise SystemExit()
+            return (200, b'{"success":true}') if code == 200 else (code, b'{"error":{}}')
+        return 200, b'{"id":"902"}' if url.endswith("/media_publish") else b'{"id":"901"}'
+
+    p.graph.transport = transport
+
+
+@pytest.mark.parametrize("immediate", [True, False])
+def test_zero_byte_same_container_one_repair_and_one_publish(env, immediate):
+    p, key, _, calls, raw = make(env, "video")
+    done = {"id": "901", "status_code": "FINISHED"}
+    receipt = {"id": "902", "permalink": "https://www.instagram.com/reel/abc123/"}
+    reel_transport(p, calls, [empty_reel(), empty_reel(), done, receipt], first=400 if immediate else 200)
+    result = p.send(key, consent=True)
+    if not immediate:
+        assert result["state"] == "processing"
+        result = p.check(key, recover_empty=True)
+    assert result["state"] == "processing" and result["emptyRecovery"] == "sent"
+    with pytest.raises(MetaError):
+        p.publish(key, consent=True)
+    assert p.check(key, recover_empty=True)["state"] == "ready"
+    assert p.publish(key, consent=True)["remoteId"] == "902"
+    assert p.check(key, recover_empty=True)["state"] == "published"
+    assert p.check(key, recover_empty=True)["state"] == "published"
+    with pytest.raises(MetaError):
+        p.publish(key, consent=True)
+    posts = [c for c in calls if c[0] == "POST"]
+    assert len(posts) == 4 and posts[0][1].endswith("/media") and posts[-1][1].endswith("/media_publish")
+    assert posts[1] == posts[2] and posts[1][1].endswith("/901") and posts[1][3] == raw
+    assert parse_qs(posts[-1][3].decode()) == {"creation_id": ["901"]}
+    assert all("video_status" in url for method, url, _, _ in calls if method == "GET" and "/901?" in url)
+
+
+@pytest.mark.parametrize("scheduled", [False, True])
+def test_studio_empty_reel_delivery_then_receipt(env, monkeypatch, scheduled):
+    from types import SimpleNamespace
+    from newsflow.publishing import image_video_delivery as delivery
+    from newsflow.publishing.calendar import KST
+
+    p, _, media, calls, _ = make(env, "video")
+    state = SimpleNamespace(sessions=env.sessions, meta_execution_enabled=True,
+                            youtube=SimpleNamespace(accounts=lambda: []))
+    worker = delivery.ImageVideoDelivery(state, lambda: (env.a, p), None)
+    monkeypatch.setattr(worker, "media", p.resolve)
+    due = (utcnow() + timedelta(minutes=5)).astimezone(KST).replace(second=0, microsecond=0)
+    project = "character-studio:" + "a" * 32
+    options = dict(project=project, sha=media["sha256"], platform="instagram", account=env.ids[0],
+                   copy=dict(title="바닷가", description="기차 여행", hashtags=["#여행"]),
+                   due=due.strftime("%Y-%m-%dT%H:%M") if scheduled else "",
+                   audience="", privacy="", consent=True)
+    job = worker.approve(**options)
+    reel_transport(p, calls, [empty_reel(), empty_reel(), {"id": "901", "status_code": "FINISHED"},
+                              {"id": "902", "permalink": "https://www.instagram.com/reel/abc123/"}], first=200)
+    if scheduled:
+        worker.tick()
+        assert not calls
+        assert worker.approve(**options) == job
+        monkeypatch.setattr(delivery, "utcnow", lambda: due)
+    worker.tick()
+    worker.tick()
+    assert "0바이트" in worker.jobs(project)[0]["message"]
+    if not scheduled:
+        assert worker.approve(**options) == job
+    for _ in range(3):
+        worker.tick()
+    assert worker.jobs(project)[0]["status"] == "published"
+    assert [urlsplit(c[1]).path.split("/")[-1] for c in calls if c[0] == "POST"] == [
+        "media", "901", "901", "media_publish"]
+
+
+@pytest.mark.parametrize("second", [200, 400, 0, -1])
+def test_empty_repair_consumed_before_io_even_on_crash_or_timeout(env, second):
+    p, key, _, calls, _ = make(env, "video")
+    reel_transport(p, calls, [empty_reel()] * 4, second=second)
+    if second == -1:
+        with pytest.raises(SystemExit):
+            p.send(key, consent=True)
+    else:
+        p.send(key, consent=True)
+    reopened = MetaPublishing(p.accounts, p.graph, p.resolve, p.delivery)
+    assert reopened.recover() == int(second == -1)
+    for _ in range(2):
+        assert reopened.check(key, recover_empty=True)["state"] == "upload_unknown"
+    assert len([c for c in calls if c[0] == "POST"]) == 3
+    with pytest.raises(MetaError):
+        reopened.send(key, consent=True, retry=True)
+
+
+@pytest.mark.parametrize("change", [
+    {"bytes_transferred": 1}, {"bytes_transferred": None}, {"source_file_size": False},
+    {"source_file_size": 512}, {"errors": []}, {"errors": [{"code": 123}]}, {"status": "in_progress"},
+])
+def test_ambiguous_or_nonempty_upload_never_repaired(env, change):
+    p, key, _, calls, _ = make(env, "video")
+    data = empty_reel()
+    data["video_status"]["uploading_phase"].update(change)
+    reel_transport(p, calls, [data, data])
+    assert p.send(key, consent=True)["state"] == "upload_unknown"
+    assert p.check(key, recover_empty=True)["state"] == "upload_unknown"
+    assert [c[0] for c in calls] == ["POST", "POST", "GET", "GET"]
+
+
+@pytest.mark.parametrize("reason", ["changed", "legacy", "timeout", "readonly", "finished", "wrong_id", "duplicate"])
+def test_skip_repair_without_current_proof_and_intact_authorized_file(env, reason):
+    p, key, media, calls, _ = make(env, "video")
+    status = empty_reel()
+    if reason == "wrong_id":
+        status["id"] = "999"
+    reel_transport(p, calls, [status, {"id": "901", "status_code": "FINISHED"}],
+                   first=0 if reason == "timeout" else 200)
+    if reason == "legacy":
+        p._set(key, "upload_unknown", container_id="901")
+    else:
+        p.send(key, consent=True)
+    if reason == "changed":
+        media["path"].write_bytes(b"changed")
+    if reason == "duplicate":
+        other, = p.prepare("another", [{"connectionId": env.ids[0], "platform": "instagram"}],
+                           "different caption", reviewed=True)
+        p._set(other["id"], "published", remote_id="999")
+        reel_transport(p, calls, [empty_reel(), empty_reel()])
+    count = len(calls)
+    result = p.check(key, recover_empty=reason != "readonly")
+    assert (result["state"] == "ready") == (reason == "finished")
+    assert all(c[0] == "GET" for c in calls[count:])
+
+
+def test_reel_wire_transport_has_exact_binary_length_and_no_redirect(env, monkeypatch):
+    from unittest.mock import MagicMock
+    from pydantic import SecretStr
+    from newsflow.meta import graph
+    *_, raw = make(env, "video")
+    conn = MagicMock()
+    response = conn.getresponse.return_value.__enter__.return_value
+    response.status = 307
+    response.read.return_value = b'{}'
+    factory = MagicMock(return_value=conn)
+    monkeypatch.setattr(graph, "HTTPSConnection", factory)
+    with pytest.raises(MetaError):
+        MetaGraph().upload_reel("901", SecretStr("synthetic"), raw)
+    assert factory.call_args.args == ("rupload.facebook.com",)
+    assert conn.request.call_count == 1
+    assert conn.request.call_args.args == ("POST", "/ig-api-upload/v26.0/901")
+    data = conn.request.call_args.kwargs
+    assert data["body"] == raw and data["headers"]["offset"] == "0"
+    assert data["headers"]["file_size"] == data["headers"]["Content-Length"] == str(len(raw))
+    conn.close.assert_called_once()
+
+
 def test_reel_upload_timeout_keeps_container_and_get_recovers_without_repost(env):
     p, key, _media, calls, _raw = make(env, "video")
     base = p.graph.transport

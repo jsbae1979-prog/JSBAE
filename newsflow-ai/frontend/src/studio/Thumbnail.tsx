@@ -1,3 +1,4 @@
+import { useSelectedCover } from "./VideoCovers";
 import { useState } from "react";
 import { Film } from "lucide-react";
 
@@ -13,6 +14,7 @@ export function Thumbnail({
   kind?: string;
   eager?: boolean;
 }) {
+  src = useSelectedCover(src);
   return (
     <ThumbnailImage
       key={src ?? "missing"}

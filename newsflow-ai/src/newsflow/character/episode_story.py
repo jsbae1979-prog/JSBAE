@@ -229,6 +229,7 @@ SCRIPT_INSTRUCTION = (
     'No dialogue, no voices, no music or lip movement for speech anywhere. Do not put these directions in positive fields. '
     'Korean hook_caption and end_caption <=20 characters; captions label situations, never speech. '
     'Upload has Korean title <=60 characters, description <=200 characters and 3-6 hashtags. '
+    'Every hashtag in the hashtags array MUST start with #, with no spaces or punctuation inside. '
     'Avoid recent joke structures. No real people, brands, copyrighted characters, violence or insults. Not aimed at children.'
 )
 
@@ -324,7 +325,11 @@ def scene_prompt(character, scene, native_sound, role='', story_format=None):
     parts = [character['style_lock'], character['appearance'], *supporting, ROLE_DIRECTIONS.get(role,''), scene.action,
              f'Camera: {scene.camera}.', 'Exaggerated comedic expressions and body language.',
              'No dialogue, no voices, no music, no text on screen.']
-    if native_sound:
+    if native_sound and character.get('audible_reactions'):
+        from .reaction_audio import REACTION_CUE
+        parts[-1] = 'No dialogue, narration, music or on-screen text. ' + REACTION_CUE
+        parts.append(f'Action sounds: {scene.sound or "environmental ambience"}.')
+    elif native_sound:
         parts.append(f'Ambient sound effects only: {scene.sound or 'environmental ambience'}. No dialogue, no voices, no music.')
     else:parts.append('Silent video.')
     text = ' '.join(parts)

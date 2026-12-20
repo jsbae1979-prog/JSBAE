@@ -6,7 +6,7 @@ from unittest.mock import patch
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from newsflow.db.models import AppSetting, APIRequestReservation, ProductionSchedule, ScheduledRun, utcnow
-from newsflow.scheduler.content_workflow import AuthoringNotSent, ContentWorkflow
+from newsflow.scheduler.content_workflow import AuthoringNotSent, ContentWorkflow, authoring_request_id
 
 
 class AuthoringRecoveryTest(unittest.TestCase):
@@ -62,4 +62,33 @@ class AuthoringRecoveryTest(unittest.TestCase):
         self.fail=AuthoringNotSent('authentication_required')
         self.assertEqual(self.workflow.advance(self.run),'authoring_not_sent')
         self.assertEqual(self.workflow._read(self.run)['reserved'],'1')
+        self.assertEqual(self.calls,1)
+
+    def test_completed_other_production_does_not_consume_this_productions_limit(self):
+        old_run = uuid4().hex
+        prior = authoring_request_id(old_run, 'timed_review')
+        with self.sessions.begin() as session:
+            session.add(ScheduledRun(id=old_run, job_id=uuid4().hex, schedule_id=uuid4().hex,
+                scheduled_for=utcnow(), status='completed', message='', options={'content_workflow':{
+                    'mode':'trend_shorts','state':'completed'}}))
+            session.add(APIRequestReservation(id='prior',request_id=prior,kind='script',model='model',
+                provider='claude_api',status='unknown',finished_at=utcnow(),reserved_usd='0.237',bounds={},prices={}))
+        self.assertEqual(self.workflow.advance(self.run), 'waiting_author')
+        self.fail = None
+        with patch('newsflow.scheduler.content_workflow.validate_authorization', return_value={'analysis_provider':'claude_api'}):
+            self.assertEqual(self.workflow.advance(self.run), 'ready')
+        self.assertEqual(self.workflow._read(self.run)['reserved'], '3')
+        with self.sessions() as session:
+            receipt = session.get(APIRequestReservation, 'prior')
+            self.assertEqual((receipt.status, receipt.reserved_usd), ('unknown','0.237'))
+            self.assertIsNone(session.get(AppSetting, 'trend.prior:' + self.run))
+
+    def test_unknown_with_no_proven_other_owner_does_not_poll_or_resend(self):
+        self.assertEqual(self.workflow.advance(self.run), 'waiting_author')
+        with self.sessions.begin() as session:
+            session.add(APIRequestReservation(id='own',request_id=authoring_request_id(self.run,'timed_review'),
+                kind='script',model='model',provider='claude_api',status='unknown',finished_at=utcnow(),
+                reserved_usd='1',bounds={},prices={}))
+        with patch('newsflow.scheduler.content_workflow.validate_authorization', return_value={'analysis_provider':'claude_api'}):
+            self.assertEqual(self.workflow.advance(self.run),'author_receipt_unresolved')
         self.assertEqual(self.calls,1)
