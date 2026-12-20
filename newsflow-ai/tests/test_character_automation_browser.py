@@ -39,11 +39,8 @@ def test_default_studio_modes_and_cast_are_local_until_prepare(app, browser):
 
 
 def open_episode_editor(page, origin):
-    # Existing episode actions live under job_id. Start a clean job from the
-    # history dialog, including when a bookmarked job is no longer available.
-    page.goto(origin + "/studio/characters?job_id=" + "f" * 32)
-    page.get_by_role("button", name="작업 이력", exact=True).click()
-    page.get_by_role("button", name="새 작업", exact=True).click()
+    # The job_id route hosts the archived episode editor.
+    page.goto(origin + "/studio/characters?job_id=new")
 
 
 def test_registered_profiles_openai_script_editor_and_responsive_layout(app,browser,tmp_path):
@@ -61,7 +58,9 @@ def test_registered_profiles_openai_script_editor_and_responsive_layout(app,brow
     with local_server(app) as origin:
         context=browser.new_context(viewport={'width':1920,'height':1080})
         context.route('**/*',lambda route:route.continue_() if route.request.url.startswith(origin+'/') else route.abort())
-        context.route('**/api/studio/characters/*/story-review',lambda route:route.fulfill(
+        context.route('**/api/studio/characters/*/story-cost',lambda route:route.fulfill(
+            json={'ready':True,'token':'c'*64,'estimated_max_usd':'0.12'}))
+        context.route('**/api/studio/characters/*/story-review?cost_confirmation=true',lambda route:route.fulfill(
             json={'ready':True,'review':{'token':'','count':0,'held_usd':'0'}}))
         page=context.new_page();errors=[];page.on('pageerror',lambda error:errors.append(str(error)))
         open_episode_editor(page,origin)
@@ -74,6 +73,12 @@ def test_registered_profiles_openai_script_editor_and_responsive_layout(app,brow
         page.get_by_label('스토리 주제',exact=True).fill('정원의 아침')
         expect(page.get_by_role('button',name='스토리 자동 생성하기')).to_be_enabled()
         page.get_by_role('button',name='스토리 자동 생성하기').click()
+        cost=page.get_by_role('dialog',name='스토리 비용 확인',exact=True)
+        confirm=cost.get_by_role('button',name='이번 새 스토리 요청',exact=True)
+        expect(confirm).to_be_disabled()
+        assert not state.character_authoring.calls
+        cost.get_by_role('checkbox').check()
+        confirm.click()
         expect(page.get_by_role('heading',name='한글 스토리 · 합성 펭귄의 정원',exact=True)).to_be_visible(timeout=20000)
         expect(page.get_by_label('스토리 주제',exact=True)).to_have_value('정원의 아침')
         # Existing stories may be regenerated only after a separate explicit confirmation.
@@ -265,9 +270,8 @@ def test_analysis_failure_is_visible_in_modal_footer_and_preserves_draft(app,bro
         dialog=page.get_by_role('dialog',name='새 캐릭터 등록',exact=True)
         dialog.get_by_role('textbox',name='캐릭터 이름',exact=True).fill('보존할 합성 캐릭터')
         dialog.get_by_role('textbox',name='성격',exact=True).fill('천천히 주변을 살펴보는 성격')
-        dialog.get_by_text('AI로 특징 초안 만들기 · 선택 사항',exact=True).click()
         expect(dialog.get_by_label('선택한 AI에 참조 이미지를 전송하는 유료 분석에 동의합니다.',exact=True)).to_have_count(0)
-        dialog.get_by_role('button',name='이미지로 특징 초안 만들기',exact=True).click()
+        dialog.get_by_role('button',name='AI로 캐릭터 특징 자동 완성',exact=True).click()
         alert=dialog.get_by_role('alert')
         expect(alert).to_have_text('특징 초안을 만들지 못했습니다.'+(' 외형 설명: 글자 수 초과' if failure_kind=='schema' else ''))
         dialog.locator('.character-modal-body').evaluate('(e)=>e.scrollTop=0')

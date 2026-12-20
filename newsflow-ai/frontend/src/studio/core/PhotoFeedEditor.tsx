@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { Item } from "../contracts";
 import { Panel, Empty } from "./shared";
+import type {Controller} from './shared';
 import "./photo-feed.css";
 // Only pixels affect the local preview; caption/hashtags remain separate.
 function visualKey(form: Item, background: string) {
@@ -34,6 +35,7 @@ export default function PhotoFeedEditor({
   resultPicker,
   statusPanel,
 }: {
+  c: Controller;
   batch: Item;
   rank: number;
   csrf: string;

@@ -9,6 +9,7 @@ export type View = {
   libraryRemovalAvailable?: boolean;
   libraryPurgeAvailable?: boolean;
   collections: Record<string, Item[]>;
+  schedulerStatus?: { running: boolean; error: boolean };
   catalog: Item;
   projects?: Item[];
   characterStudioPending?: boolean;

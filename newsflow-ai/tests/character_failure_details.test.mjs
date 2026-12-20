@@ -85,7 +85,8 @@ async function diagnoseDialog({ reject = false, ack = true, gates = {} } = {}) {
     // is not applicable (CommandDialog's !actionKind branches). Each guard is
     // independently exercised below with an explicit blocked fixture.
     compactCharacter: false, compactConsent: false, quoteReady: true,
-    analysisReady: true, collectionReady: true, newsScriptReady: true, registrationReady: true,
+    analysisReady: true, collectionReady: true, newsScriptReady: true, registrationReady: true, videoEstimateReady: true, imageCostReady: true,
+    videoConfirm: false, compactImage: false,
     registeredRSS: false, quoteSubmit: false, collecting: false, modelRegistration: false,
     categoryRSS: false, ...gates,
     checkingCharacterScenes: false, diagnosingCharacterScenes: true,
@@ -120,7 +121,7 @@ test("one explicit diagnosis reloads stored details once, including after a part
 for (const [label, gates] of [
   ["request already busy", {busy: true}],
   ["compact consent missing", {compactConsent: true, risky: false}],
-  ...["quoteReady", "analysisReady", "collectionReady", "newsScriptReady", "registrationReady"]
+  ...["quoteReady", "analysisReady", "collectionReady", "newsScriptReady", "registrationReady", "videoEstimateReady", "imageCostReady"]
     .map((field) => [field + " incomplete", {[field]: false}]),
 ]) {
   test("diagnoseDialog blocks " + label + " without request, reload or close", async () => {

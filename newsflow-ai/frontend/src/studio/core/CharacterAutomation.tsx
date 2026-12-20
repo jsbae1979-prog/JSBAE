@@ -144,6 +144,13 @@ export function CharacterProfiles({ profiles, selected, onSelect, ensureAsset, m
       <button type="submit" form={formId} disabled={disabled||busy} className="primary">{busy?'처리 중…':'캐릭터 저장'}</button></>}>
       <form id={formId} ref={form} className="character-profile-form" onSubmit={e=>{e.preventDefault();void act('save');}}>
         <p>선택한 이미지에 이름과 특징을 저장합니다. 사용 권한이 있는 캐릭터만 등록하세요.</p>
+        <section className="character-profile-ai">
+          <fieldset disabled={disabled||busy}>
+            <button type="button" disabled={!available} onClick={()=>void act('analyze')}>AI로 캐릭터 특징 자동 완성</button>
+            <small>선택한 AI로 이미지를 분석합니다. 저장한 요청당 한도를 적용합니다.</small>
+            {candidates.length>0&&<div className="character-profile-actions">{candidates.map((p,i)=><button type="button" key={i} onClick={()=>setDraft(v=>({...v,name_ko:p.name_ko,personality:p.personality,comedy_formula:p.comedy_formula}))}>{p.name_ko} 선택</button>)}</div>}
+          </fieldset>
+        </section>
         {speciesReview&&<section aria-label="종류 초안 검토">
           <p role="status">초안을 받았습니다. 종류는 짧게 수정하거나 비워두세요.</p>
           <details><summary>종류 원문 · {speciesReview.characters}자</summary><p>{speciesReview.original}</p></details>
@@ -160,13 +167,6 @@ export function CharacterProfiles({ profiles, selected, onSelect, ensureAsset, m
             {!speciesReview&&<label>종류<input value={draft.species} maxLength={40} placeholder="예: rabbit" onChange={e=>setDraft(v=>({...v,species:e.target.value}))}/></label>}
             <label>이야기의 세계<input value={draft.comedy_formula.world} maxLength={60} onChange={e=>setDraft(v=>({...v,comedy_formula:{...v.comedy_formula,world:e.target.value}}))}/></label>
             <label className="character-profile-wide">고정 스타일 · 영어<input value={draft.style_lock} maxLength={600} placeholder="비워두면 기본 스타일 사용" onChange={e=>setDraft(v=>({...v,style_lock:e.target.value}))}/></label>
-          </fieldset>
-        </details>
-        <details className="character-profile-ai"><summary>AI로 특징 초안 만들기 · 선택 사항</summary>
-          <fieldset disabled={disabled||busy}>
-            <button type="button" disabled={!available} onClick={()=>void act('analyze')}>이미지로 특징 초안 만들기</button>
-            <small>선택한 AI로 이미지를 분석합니다. 저장한 요청당 한도를 적용합니다.</small>
-            {candidates.length>0&&<div className="character-profile-actions">{candidates.map((p,i)=><button type="button" key={i} onClick={()=>setDraft(v=>({...v,name_ko:p.name_ko,personality:p.personality,comedy_formula:p.comedy_formula}))}>{p.name_ko} 선택</button>)}</div>}
           </fieldset>
         </details>
         <details className="character-profile-extra"><summary>조연·대상 시청자</summary><fieldset disabled={disabled||busy}>

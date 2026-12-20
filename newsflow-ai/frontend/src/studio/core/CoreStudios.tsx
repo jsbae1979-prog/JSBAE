@@ -11,7 +11,7 @@ import "./core-studios.css";
 export default function CoreStudios(props: {module: string; onNavigate: (page: string) => void}) {
   if (props.module === "characters") {
     const query = new URLSearchParams(location.search);
-    if (query.has("project") || !query.has("job_id")) return <CharacterShortsWorkspace />;
+    if (query.has("project") || (!query.has("job_id") && !query.has("precision"))) return <CharacterShortsWorkspace />;
   }
   return <ExistingStudio {...props} />;
 }

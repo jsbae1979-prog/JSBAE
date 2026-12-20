@@ -30,3 +30,10 @@ dialog.feed-image-preview::backdrop{background:rgba(0,7,18,.82)}
 
 .core-studio .image-result-enlarge{display:block;width:100%;padding:0;position:relative;background:transparent;border:0;cursor:zoom-in}
 .core-studio .image-result-enlarge>span{position:absolute;right:10px;bottom:10px;padding:5px 9px;background:#102039dd;color:white;border-radius:5px}
+
+.core-studio .image-result-stage {display:grid;justify-items:center;min-width:0;max-width:100%;gap:5px}
+.core-studio .core-image-result button.image-result-photo {display:block;width:fit-content;max-width:100%;min-width:0;min-height:0;padding:0;border:0;background:transparent;cursor:zoom-in}
+.core-studio .image-result-photo img {display:block;width:auto;height:auto;max-width:100%;max-height:min(52vh,480px);object-fit:contain;border-radius:6px}
+.core-studio .image-result-tools {display:flex;justify-content:center;gap:8px}
+.core-studio .easy-panel video {display:block;max-width:100%;max-height:55vh;margin:auto}
+.core-studio .character-auto-entry {display:inline-flex;align-items:center;gap:6px;padding:7px 10px;border:1px solid #466186;border-radius:7px;color:#d7e6ff;text-decoration:none}

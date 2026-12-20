@@ -23,39 +23,25 @@ import { useStudio } from "../core/shared";
 export type Controller = ReturnType<typeof useManagement>;
 export function useManagement(module: string) {
   const c = useStudio(module),
-    [workspace, setWorkspace] = useState<Item | null>(null),
     [publishing, setPublishing] = useState<Item | null>(null),
     [extraError, setExtraError] = useState("");
   useEffect(() => {
     let active = true;
     setExtraError("");
-    if (module === "library") return;
-    Promise.all(
-      ["/api/studio/workspace", "/api/studio/modules/publishing"].map(
-        async (url) => {
-          const r = await fetch(url, {
-            credentials: "same-origin",
-            cache: "no-store",
-          });
-          if (!r.ok) throw Error("연결된 저장 자료를 확인하지 못했습니다.");
-          return r.json();
-        },
-      ),
-    )
-      .then(([w, p]) => {
-        if (active) {
-          setWorkspace(w);
-          setPublishing(p);
-        }
-      })
-      .catch((e) => {
-        if (active) setExtraError(String(e.message));
-      });
+    if (!c.view || c.view.module !== module) return;
+    if (module !== "settings" && module !== "analytics") return;
+    fetch("/api/studio/modules/publishing?section=" + (module === "analytics" ? "analytics" : "accounts"), {
+      credentials: "same-origin", cache: "no-store",
+    }).then(response => {
+      if (!response.ok) throw Error("게시 계정 정보를 확인하지 못했습니다.");
+      return response.json();
+    }).then(p => { if (active) setPublishing(p); })
+      .catch(e => { if (active) setExtraError(String(e.message)); });
     return () => {
       active = false;
     };
   }, [module, c.view]);
-  return { ...c, workspace, publishing, extraError };
+  return { ...c, publishing: module === "publishing" ? c.view : publishing, extraError };
 }
 export function Panel({
   title,
@@ -178,7 +164,13 @@ export const platforms = [
 ];
 export function PlatformIcon({ id }: { id: string }) {
   const p = platforms.find((p) => p.id === id);
-  return <span className={"mg-platform-icon " + id}>{p?.symbol ?? "◈"}</span>;
+  const shapes: Record<string, ReactNode> = {
+    instagram: <g fill="none" stroke="currentColor" strokeWidth="2"><rect x="3" y="3" width="18" height="18" rx="5"/><circle cx="12" cy="12" r="4.2"/><circle cx="17.6" cy="6.6" r="1" fill="currentColor" stroke="none"/></g>,
+    youtube: <path fill="currentColor" d="M8 5.5v13l11-6.5z"/>,
+    tiktok: <path fill="currentColor" d="M14 2h3a5 5 0 0 0 5 5v3a8 8 0 0 1-5-1.7v7.2a6.5 6.5 0 1 1-7-6.5v3.3a3.2 3.2 0 1 0 4 3.2z"/>,
+  };
+  return <span aria-hidden="true" className={"mg-platform-icon " + id}>{shapes[id] ?
+    <svg viewBox="0 0 24 24" width="80%" height="80%" focusable="false">{shapes[id]}</svg> : p?.symbol ?? "◈"}</span>;
 }
 export function Media({
   url,
@@ -265,6 +257,11 @@ export function Accounts({
     const rows = onConfigure && ["facebook", "instagram"].includes(p.id)
       ? (metaAccounts ?? []).filter((a: Item) => p.id === "facebook" || a.instagramId)
       : accounts?.filter((a: Item) => a.platform === p.id) ?? [];
+    if (onConfigure && p.id === 'tiktok') return [{ p, rows: [], key: p.id }];
+    if (p.id === 'youtube' && onConfigure) {
+      const ready = rows.filter((a: Item) => a.status === 'connected' && a.api_ready === true);
+      return [{ p, rows: ready, key: p.id }];
+    }
     return rows.length
       ? rows.map((a: Item) => ({ p, rows: [a], key: p.id + a.id }))
       : [{ p, rows: [], key: p.id }];
@@ -284,16 +281,17 @@ export function Accounts({
                   <strong>{a.label || `계정 #${a.id}`}</strong>
                   <small>{onConfigure && ["facebook", "instagram"].includes(p.id)
                     ? (a.state === "connected" ? "연결됨 · 게시 전 권한 확인" : "재연결 또는 권한 확인 필요")
-                    : "등록됨 · 실제 인증/권한 미검증"}</small>
+                    : p.id === 'youtube' && a.status === 'connected' && a.api_ready === true ? '채널 연결됨' : "등록됨 · 실제 인증/권한 미검증"}</small>
                 </p>
               ))
             ) : (
-              <p>{accounts ? "등록 계정 없음" : "계정 정보 미확인"}</p>
+              <p>{accounts ? (p.id === 'youtube' ? '연결된 채널 없음' : '등록 계정 없음') : '계정 정보 미확인'}</p>
             )}
             {!(onConfigure && p.id === "tiktok") && <Badge
               value={
                 onConfigure && ["facebook", "instagram"].includes(p.id)
                   ? rows.some((a: Item) => a.state === "connected") ? "active" : "연결 필요"
+                  : p.id === 'youtube' && onConfigure ? (rows.length ? 'active' : '연결 필요')
                   : ["tiktok", "facebook"].includes(p.id) ? "blocked" : "review_required"
               }
             />}

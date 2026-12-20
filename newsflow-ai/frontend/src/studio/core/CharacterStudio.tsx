@@ -1,3 +1,6 @@
+import {submitOriginal} from "../CommandDialog";
+import {characterCommand} from "./CharacterAutomation";
+import CharacterPrecision from "./CharacterPrecision";
 import {useSceneProgress} from "./useSceneProgress";
 import {SavedStoryReview} from './SavedStoryReview';
 import { useEffect, useRef, useState, type ReactNode } from "react";
@@ -24,7 +27,7 @@ import {
   X,
 } from "lucide-react";
 import { Thumbnail } from "../Thumbnail";
-import { safeMedia, type Item } from "../contracts";
+import { actions, safeMedia, type Item } from "../contracts";
 import {
   Empty,
   Media,
@@ -133,7 +136,7 @@ function LocalReference({ file }: { file: File }) {
 }
 type StoryRequestDraft = { jobId: string; inputKey: string; requestId: string };
 type StoryRequestReview = StoryRequestDraft & {
-  token: string; count: number; heldUsd: string; duration: number; model: string; limit: string;
+  token: string; count: number; duration: number; model: string; costToken: string; estimatedMaxUsd: string;
 };
 
 type TrialStatus = {
@@ -485,12 +488,12 @@ const defaultSettings: Settings = {
 const stamp = (n: number) =>
   `${Math.floor(Math.round(n) / 60)}:${String(Math.round(n) % 60).padStart(2, "0")}`;
 
-export default function CharacterStudio({ c }: { c: Controller }) {
+function FastCharacterStudio({ c }: { c: Controller }) {
   const [id, setId] = useState(() => {
       const query = new URLSearchParams(window.location.search);
       if (!query.has("job_id")) return "";
       const requested = query.get("job_id") ?? "";
-      return /^[a-f0-9]{32}$/.test(requested) ? requested : "unavailable";
+      return requested === "new" || /^[a-f0-9]{32}$/.test(requested) ? requested : "unavailable";
     }),
     [topic, setTopic] = useState(""),
     [scene, setScene] = useState(-1);
@@ -510,10 +513,12 @@ export default function CharacterStudio({ c }: { c: Controller }) {
   const savedUploads = useRef(new WeakMap<File, string>());
   const [confirmedLibraryAssets, setConfirmedLibraryAssets] = useState<Record<string, boolean>>({});
 
+  const safeSceneImage = (url: unknown): url is string => typeof url === "string" && /^\/image-studio\/assets\/studio-[a-f0-9]{64}\.png$/.test(url);
   const [scenePreview, setScenePreview] = useState<{
     url: string;
     title: string;
     seconds: number;
+    image?: boolean;
   } | null>(null);
   const [asset, setAsset] = useState("");
   const [referenceJob, setReferenceJob] = useState("");
@@ -628,7 +633,8 @@ export default function CharacterStudio({ c }: { c: Controller }) {
   });
   const canDiagnoseScenes = job?.state === "scene_review" && !!job?.studio_selection && failureDetails.length > 0
     && clips.every((clip) => ["failed", "nsfw", "canceled", "submitted", "downloaded"].includes(clip.state)
-      || (job.automation_version === 1 && clip.state === "waiting_dependency"));
+      || (job.automation_version === 1 && clip.state === "waiting_dependency")
+      || (job.precisionConnected && clip.state === "waiting_review"));
   const selectedClip = clips.find((x) => x.position === scene + 1);
   const singleVideo =
     clips.length === 1 &&
@@ -719,7 +725,7 @@ export default function CharacterStudio({ c }: { c: Controller }) {
     : estimate.upper;
   const budgetExceeded =
     budgetAmount !== null && Number(per) > 0 && budgetAmount > Number(per);
-  const settingsFrozen = frozen && !pendingReferenceCopy;
+  const settingsFrozen = !!job?.precisionWorkId || (frozen && !pendingReferenceCopy);
   const legacy = !!job && !job.studio_selection;
   const lockedScriptModel = !!job?.studio_selection;
   const legacyStoryTiming = !!story && job?.automation_version !== 1 && scenes.length !== 5;
@@ -953,7 +959,7 @@ export default function CharacterStudio({ c }: { c: Controller }) {
       return next;
     });
   }
-  async function sendStory(draft: StoryRequestDraft, reviewToken = "") {
+  async function sendStory(draft: StoryRequestDraft, reviewToken = "", costToken = "") {
     // This is the only paid dispatch. Never replay it after an uncertain response.
     preparedStory.current = null;
     setStoryRequests((value) => ({ ...value, [draft.inputKey]: draft.requestId }));
@@ -962,6 +968,7 @@ export default function CharacterStudio({ c }: { c: Controller }) {
       consent: "true",
       csrf_token: c.view?.csrfToken ?? "",
       ...(reviewToken ? { review_token: reviewToken, review_consent: "true" } : {}),
+      ...(costToken ? { cost_token: costToken, cost_consent: "true" } : {}),
     });
     const response = await fetch("/api/studio/characters/auto-story", {
       method: "POST", credentials: "same-origin",
@@ -986,7 +993,7 @@ export default function CharacterStudio({ c }: { c: Controller }) {
     if (!review || !storyReviewConsent || sending.current || review.inputKey !== storyRequestKey()) return;
     sending.current = true; setBusy(true); setFailure("");
     setStoryReview(null); setStoryReviewConsent(false);
-    try { await sendStory(review, review.token); }
+    try { await sendStory(review, review.token, review.costToken); }
     catch (error) { setFailure(error instanceof Error ? error.message : "스토리 요청 결과를 확인하지 못했습니다. 자동 재전송하지 않습니다."); }
     finally { await refreshStoryResult(); }
   }
@@ -1026,20 +1033,20 @@ export default function CharacterStudio({ c }: { c: Controller }) {
         setPerOverrides((value) => ({ ...value, [data.id]: per }));
       }
       selectStoryDraft(draft.jobId);
-      const response = await fetch(`/api/studio/characters/${draft.jobId}/story-review`, { credentials: "same-origin" });
+      const response = await fetch(`/api/studio/characters/${draft.jobId}/story-review?cost_confirmation=true`, { credentials: "same-origin" });
       const review = await response.json().catch(() => ({}));
       if (!response.ok || review.ready !== true) throw Error(
         typeof review.message === "string" ? review.message : "스토리 요청 조건을 확인하지 못했습니다. 유료 요청은 보내지 않았습니다.");
-      if (review.review?.token) {
-        if (typeof review.review.token !== "string" || !/^[a-f0-9]{64}$/.test(review.review.token) ||
-            !Number.isInteger(review.review.count) || review.review.count < 1) throw Error("이전 요청 확인 정보를 읽지 못했습니다. 유료 요청은 보내지 않았습니다.");
-        setStoryReview({ ...draft, token: review.review.token, count: review.review.count,
-          heldUsd: String(review.review.held_usd), duration: settings.duration,
-          model: settings.script_model, limit: per });
-        return;
-      }
-      dispatched = true;
-      await sendStory(draft);
+      const costResponse=await fetch(`/api/studio/characters/${draft.jobId}/story-cost`, {credentials:'same-origin',cache:'no-store'});
+      const cost=await costResponse.json().catch(()=>({}));
+      if (!costResponse.ok || cost.ready !== true || typeof cost.token !== 'string' || !/^[a-f0-9]{64}$/.test(cost.token))
+        throw Error(typeof cost.message==='string' ? cost.message : '스토리 예상 비용을 확인하지 못했습니다.');
+      const reviewToken=review.review?.token ?? '';
+      if (reviewToken && (typeof reviewToken !== 'string' || !/^[a-f0-9]{64}$/.test(reviewToken)))
+        throw Error('이전 요청 확인 정보를 읽지 못했습니다.');
+      setStoryReview({ ...draft, token: reviewToken, count: Number(review.review?.count ?? 0),
+        duration:settings.duration,model:settings.script_model,costToken:cost.token,estimatedMaxUsd:String(cost.estimated_max_usd) });
+      return;
     } catch (error) {
       if (!createdKnown && error instanceof Error && "status" in error && error.status === 422) unlockUnsentStory(inputKey);
       setFailure(error instanceof Error ? error.message : "스토리 요청 중단 · 자동 재전송하지 않습니다.");
@@ -1140,6 +1147,9 @@ export default function CharacterStudio({ c }: { c: Controller }) {
   }
   async function saveSettings() {
     if (!job?.studio_selection || pendingReferenceCopy) return false;
+    // Confirmed scene images already freeze the precision video settings.
+    // The backend deliberately rejects edits; quote the linked job unchanged.
+    if (job.precisionWorkId) return job.state === "quoted";
     const form = new FormData();
     form.set("settings", JSON.stringify(settings));
     form.set("episode_limit", per);
@@ -1178,19 +1188,19 @@ export default function CharacterStudio({ c }: { c: Controller }) {
       setFailure(error instanceof Error ? error.message : "복구 결과를 확인하세요. 자동 재요청하지 않습니다.");
     } finally { setBusy(false); sending.current = false; }
   }
-  async function quote() {
+  async function quote(forceRefresh = false) {
     if (sending.current || pendingReferenceCopy || scriptDirty) return;
     sending.current = true;
     setBusy(true);
     setFailure("");
     try {
-      if (await saveSettings()) {
+      if (await saveSettings() && !forceRefresh && job?.quoteStatus !== "expired") {
         c.setNotice("설정을 저장했습니다. 현재 견적을 사용할 수 있습니다.");
         return;
       }
       c.open("character_act_prepare", {
         job_id: job?.id,
-        state: "script_review",
+        state: job?.precisionWorkId ? job.state : "script_review",
       });
     } catch (e) {
       setFailure(e instanceof Error ? e.message : "영상 설정 저장 실패");
@@ -1198,6 +1208,18 @@ export default function CharacterStudio({ c }: { c: Controller }) {
       setBusy(false);
       sending.current = false;
     }
+  }
+  async function reviewNextClip() {
+    if(isBusy || sending.current || !job?.pendingClipReview || !c.view || !executionEnabled)return;
+    sending.current=true;setBusy(true);setFailure('');
+    try {
+      await characterCommand(`/character/${job.id}/review-clip`,c.view.csrfToken??'',{
+        position:String(job.pendingClipReview.position),clip_sha256:job.pendingClipReview.clip_sha256,consent:'true'});
+      const command=actions.find(a=>a.id==='character_act_check');
+      if(!command)throw Error('장면 진행 연결을 확인하세요.');
+      await submitOriginal(command,{job_id:job.id,consent:true},c.view,{});
+    } catch(e) {setFailure(e instanceof Error?e.message:'현재 결과를 확인하세요. 자동 재요청하지 않습니다.');}
+    finally {sending.current=false;setBusy(false);await c.load();}
   }
   function action(kind: string, label: string, allowed: string[]) {
     const connectionUnavailable = !executionEnabled && ["submit", "check", "diagnose", "retry-quote", "retry-scene"].includes(kind);
@@ -1215,7 +1237,7 @@ export default function CharacterStudio({ c }: { c: Controller }) {
             kind === "retry-scene" ? job?.retry_hash : job?.quote_hash,
           retry_hash: job?.retry_hash,
           retryQuote: job?.retryQuote,
-          __refreshQuote: kind === 'submit' ? quote : undefined,
+          __refreshQuote: kind === 'submit' ? () => quote(true) : undefined,
         }}
         disabled={
           isBusy ||
@@ -1283,12 +1305,12 @@ export default function CharacterStudio({ c }: { c: Controller }) {
           <button type="button" onClick={()=>setRegenerateConfirm(null)}>취소</button>
           <button type="button" className="primary" disabled={busy || regenerateConfirm!==currentStoryInput || !knownStory}
             onClick={()=>{setRegenerateConfirm(null);void autoStory(true);}}>새 스토리 생성</button></>}>
-        <p>{topic}</p><p>{settings.duration}초 · {settings.script_model} · 이번 작업 상한 US${per}</p>
+        <p>{topic}</p><p>{settings.duration}초 · {settings.script_model}</p>
         <p>보관된 응답과 기존 작업은 유지합니다. 새 스토리 생성에는 추가 비용이 발생하며 실패하면 자동 재요청하지 않습니다.</p>
       </CharacterModal>}
       {savedStoryOpen && job?.id && <SavedStoryReview key={job.id} jobId={job.id} csrf={c.view?.csrfToken ?? ""}
         onClose={()=>setSavedStoryOpen(false)} onRecovered={async()=>{await c.load();c.setNotice("편집한 스토리를 복구했습니다. 추가 AI 호출은 없습니다.");}} />}
-      {storyReview && <CharacterModal title="이전 요청 결과 미확인" busy={busy}
+      {storyReview && <CharacterModal title="스토리 비용 확인" busy={busy}
         onClose={() => { setStoryReview(null); setStoryReviewConsent(false); }}
         footer={<>
           <button type="button" disabled={busy} onClick={() => { setStoryReview(null); setStoryReviewConsent(false); }}>취소</button>
@@ -1296,10 +1318,10 @@ export default function CharacterStudio({ c }: { c: Controller }) {
             onClick={() => void confirmStoryReview()}>이번 새 스토리 요청</button>
         </>}>
         <div className="character-story-request-review">
-          <p>이전 {storyReview.count}건의 처리·과금이 아직 확인되지 않았습니다. 기존 기록은 보존합니다.</p>
-          <p className="character-story-review-reserve">기존 미확인 예약액 US${storyReview.heldUsd} · 실제 청구액 아님</p>
+          {storyReview.count > 0 && <p>이전 {storyReview.count}건의 처리·과금이 아직 확인되지 않았습니다. 기존 기록은 보존합니다.</p>}
           <dl><dt>이번 스토리</dt><dd>{topic}</dd><dt>모델 · 길이</dt><dd>{storyReview.model} · {storyReview.duration}초</dd>
-            <dt>편당 상한</dt><dd>US${storyReview.limit}</dd></dl>
+            <dt>예상 최대 비용</dt><dd>US${storyReview.estimatedMaxUsd}</dd></dl>
+          <p>입력·출력의 최대 범위로 계산한 참고 금액이며 실제 청구액과 다를 수 있습니다.</p>
           <label className="character-story-review-consent"><input type="checkbox" checked={storyReviewConsent}
             onChange={event => setStoryReviewConsent(event.target.checked)} />
             이전 요청은 재전송하지 않고, 이번 새 스토리의 유료 요청에 동의합니다.</label>
@@ -1311,6 +1333,10 @@ export default function CharacterStudio({ c }: { c: Controller }) {
       </CharacterModal>}
       <div className="kling-character-approved" aria-busy={isBusy}>
         <div className="kling-character-tools">
+          <button type="button" disabled={isBusy} onClick={()=>{
+            if ((scriptDirty || (!job && (topic || file || asset))) && !window.confirm("작성 중인 입력을 지우고 새 작업을 시작할까요?")) return;
+            window.location.assign("/studio/characters?job_id=new");
+          }}><RotateCcw size={16}/>작업 초기화</button>
           <button onClick={() => setHelp((x) => !x)}>
             <BookOpen size={16} />
             튜토리얼 보기
@@ -1344,6 +1370,7 @@ export default function CharacterStudio({ c }: { c: Controller }) {
             선택한 AI가 캐릭터 특징과 주제로 만들며, 영상 생성은 별도의 견적 승인이 필요합니다.
           </div>
         )}
+        {job?.precisionWorkId&&<a className="precision-return" href={`/studio/characters?precision=${job.precisionWorkId}`}>← 확정한 장면 이미지 보기</a>}
         <div className="kling-character-steps" aria-label="캐릭터 제작 흐름">
           {[
             [Bot, "캐릭터 선택", "참조 이미지로 캐릭터를 설정합니다."],
@@ -1553,9 +1580,9 @@ export default function CharacterStudio({ c }: { c: Controller }) {
           <section className="kling-character-card kling-character-story">
             <header>
               <h2>
-                <em>2.</em> {"스토리 생성"} <Info size={14} />
+                <em>2.</em> {job?.precisionWorkId ? "확정한 스토리" : "스토리 생성"} <Info size={14} />
               </h2>
-              <button
+              {!job?.precisionWorkId && <button
                 className="kling-character-example"
                 disabled={isBusy}
                 onClick={() => {
@@ -1568,8 +1595,9 @@ export default function CharacterStudio({ c }: { c: Controller }) {
               >
                 <Sparkles size={14} />
                 예시 주제 보기
-              </button>
+              </button>}
             </header>
+            {!job?.precisionWorkId && <>
             <label>대본 AI
               <select aria-label="대본 AI" disabled={isBusy || lockedScriptModel} value={scriptProvider?.id ?? ""}
                 onChange={(e) => {const provider = apiProviders.find(p => p.id === e.target.value); if(provider?.models?.[0]) setting("script_model",provider.models[0]);}}>
@@ -1641,6 +1669,8 @@ export default function CharacterStudio({ c }: { c: Controller }) {
             <CharacterTopics onBusy={setAutomationBusy} profile={activeProfile} model={settings.script_model} available={scriptAvailable}
               topic={topic} onTopic={setTopic} csrf={c.view?.csrfToken ?? ""} disabled={isBusy} refreshKey={`${job?.id ?? ""}:${job?.state ?? ""}:${job?.script_hash ?? ""}`}
                 />
+            </>}
+            {job?.precisionWorkId && <p role="status">{job.precisionConnected ? '이어지는 장면은 이전 영상의 마지막 화면으로 연결합니다. 장면 이미지는 구도 검토에 사용합니다.' : `확정한 장면 이미지 ${scenes.length}장을 각각 사용한 기존 작업입니다.`}</p>}
             {!ready && (
               <p role="status">
                 새 제작실 API 연결 확인 전 · 생성할 수 없습니다.
@@ -1654,7 +1684,7 @@ export default function CharacterStudio({ c }: { c: Controller }) {
                 </header>
                 <small>장면을 검토한 뒤 영상 제작을 승인하세요.</small>
                 {job?.message && <p role="status">{job.message}</p>}
-                {job?.automation_version === 1 && <CharacterScriptEditor job={job} onDirty={setScriptDirty} csrf={c.view?.csrfToken ?? ""}
+                {job?.automation_version === 1 && !job.precisionWorkId && <CharacterScriptEditor job={job} onDirty={setScriptDirty} csrf={c.view?.csrfToken ?? ""}
                   disabled={isBusy} onRefresh={c.load} />}
                 {job?.studio_selection && job.automation_version !== 1 &&
                   selectedReference &&
@@ -1677,7 +1707,7 @@ export default function CharacterStudio({ c }: { c: Controller }) {
                 {scenes.map((s, i) => (
                   <p key={i}>
                     <strong>
-                      {i + 1}. {s.caption}
+                      {i + 1}. {s.caption || `장면 ${i + 1} · ${s.seconds}초`}
                     </strong>
                     {s.narration && <small>대사 · {s.narration}</small>}
                   </p>
@@ -1769,7 +1799,7 @@ export default function CharacterStudio({ c }: { c: Controller }) {
                   </header>
                   <fieldset
                     className="kling-five-settings"
-                    disabled={isBusy || settingsFrozen || !ready}
+                    disabled={isBusy || settingsFrozen || !ready || !!job?.precisionWorkId}
                   >
                     <CapabilitySelect
                       label="영상 모델"
@@ -1788,12 +1818,12 @@ export default function CharacterStudio({ c }: { c: Controller }) {
                       onChange={changeDuration}
                       disabled={isBusy || settingsFrozen || legacyStoryTiming || (job?.automation_version === 1 && !!story)}
                       values={Object.fromEntries(
-                        (caps?.totalDurationChoices ?? Array.from({ length: 10 }, (_, i) => 15 + i * 5)).map(
+                        (job?.precisionWorkId ? [settings.duration] : caps?.totalDurationChoices ?? Array.from({ length: 10 }, (_, i) => 15 + i * 5)).map(
                           (total: number) => [String(total), `${total}초`],
                         ),
                       )}
                       supported={
-                        (caps?.totalDurationChoices ?? Array.from({ length: 10 }, (_, i) => 15 + i * 5)).map(String)
+                        (job?.precisionWorkId ? [settings.duration] : caps?.totalDurationChoices ?? Array.from({ length: 10 }, (_, i) => 15 + i * 5)).map(String)
                       }
                       unsupportedHint="이 모델은 전체 길이에 필요한 장면 길이를 지원하지 않아요."
                       hint={
@@ -1934,6 +1964,13 @@ export default function CharacterStudio({ c }: { c: Controller }) {
                       </button>
                     ) : job?.state === "quoted" ? (
                       action("submit", "영상 생성하기", ["quoted"])
+                    ) : job?.pendingClipReview ? (
+                      <div role="status"><p>장면 {job.pendingClipReview.position}을 재생해 캐릭터·소품·행동 연결을 확인하세요.</p>
+                      <button disabled={isBusy} onClick={()=>{const clip=clips.find(x=>x.position===job.pendingClipReview.position);if(safeMedia(clip?.mediaUrl))setScenePreview({url:clip!.mediaUrl,image:false,title:`장면 ${clip!.position}`,seconds:clip!.seconds});}}>장면 {job.pendingClipReview.position} 재생</button>
+                      <button className="primary" disabled={isBusy||!executionEnabled} onClick={()=>void reviewNextClip()}>
+                        장면 {job.pendingClipReview.position} 확인 · 다음 장면 만들기</button></div>
+                    ) : job?.reviewedNextReady ? (
+                      action("check", "검토한 장면에서 다음 장면 진행", ["scene_review"])
                     ) : canCheckScenes && follow.active ? (
                       <div className="kling-generation-live" role="status">
                         <LoaderCircle className={follow.paused?"":"spin"} size={20}/>
@@ -1963,7 +2000,7 @@ export default function CharacterStudio({ c }: { c: Controller }) {
                   </div>
                   {!!follow.total && ["generating","scene_review","submission_unknown","submission_not_sent","status_or_download_failed","clips_review","composing","compose_failed","completed"].includes(job?.state??"") && (
                     <section className="kling-generation-progress" aria-label="영상 제작 진행" aria-live="polite">
-                      <div><strong>{job?.state==="composing"&&!job?.composeRecoveryAvailable?"최종 영상 합성 중":job?.composeRecoveryAvailable?"합성 중단 · 다시 합성 가능":job?.state==="completed"?"최종 영상 저장 완료":follow.error?"확인 필요":follow.failed?(follow.active?"실패 장면 있음 · 남은 장면 확인 중":"확인 필요"):follow.done===follow.total?"장면 검토 준비 완료":"장면 제작 진행 중"}</strong>
+                      <div><strong>{job?.state==="composing"&&!job?.composeRecoveryAvailable?"최종 영상 합성 중":job?.composeRecoveryAvailable?"합성 중단 · 다시 합성 가능":job?.state==="completed"?"최종 영상 저장 완료":job?.pendingClipReview?"장면 검토 대기":follow.error?"확인 필요":follow.failed?(follow.active?"실패 장면 있음 · 남은 장면 확인 중":"확인 필요"):follow.done===follow.total?"장면 검토 준비 완료":"장면 제작 진행 중"}</strong>
                         <span>완료 {follow.done}/{follow.total}</span></div>
                       <progress aria-label={job?.state==="composing"&&!job?.composeRecoveryAvailable?"최종 영상 합성 진행":"장면 저장 진행률"}
                         max={follow.total} value={job?.state==="composing"&&!job?.composeRecoveryAvailable?undefined:follow.done}/>
@@ -2066,7 +2103,7 @@ export default function CharacterStudio({ c }: { c: Controller }) {
         {<section className="kling-character-card kling-character-storyboard">
           <header>
             <h2>
-              {singleVideo ? "스토리 계획" : "생성된 장면"}{" "}
+              {singleVideo ? "스토리 계획" : "장면 미리보기"}{" "}
               <small>
                 {singleVideo
                   ? `(${scenes.length}개 계획 · 15초 단일 영상)`
@@ -2093,18 +2130,21 @@ export default function CharacterStudio({ c }: { c: Controller }) {
               elapsed = edited ? edited.start + edited.seconds : elapsed + (s?.seconds ?? 0);
               const clip = clips.find((x) => x.position === i + 1);
               const media = clip?.mediaUrl;
+              const image = job?.precisionImages?.find((x: Item) => x.position === i + 1)?.imageUrl;
+              const showImage = !safeMedia(media) && safeSceneImage(image);
               const planOnly = singleVideo && !clip;
               return (
                 <button
                   key={i}
                   aria-pressed={scene === i}
-                  disabled={!s || planOnly || !safeMedia(media)}
+                  disabled={!s || planOnly || (!safeMedia(media) && !showImage)}
                   title={singleVideo ? s?.action : undefined}
                   onClick={() => {
-                    if (!planOnly && safeMedia(media)) {
+                    if (!planOnly && (safeMedia(media) || showImage)) {
                       setScene(i);
                       setScenePreview({
-                        url: media,
+                        url: showImage ? image : media,
+                        image: showImage,
                         title: singleVideo ? "15초 전체 영상" : `장면 ${i + 1}`,
                         seconds: singleVideo
                           ? Number(job?.duration ?? 15)
@@ -2117,6 +2157,8 @@ export default function CharacterStudio({ c }: { c: Controller }) {
                     <b>{i + 1}</b>
                     {safeMedia(media) ? (
                       <video src={media} preload="metadata" muted />
+                    ) : showImage ? (
+                      <img src={image} alt={`장면 ${i + 1} 확정 이미지`} style={{width:"100%",height:"100%",objectFit:"contain"}}/>
                     ) : (
                       <Clapperboard size={32} />
                     )}
@@ -2126,7 +2168,7 @@ export default function CharacterStudio({ c }: { c: Controller }) {
                       ? `${stamp(start)} - ${stamp(elapsed)}`
                       : "스토리 생성 대기"}
                   </small>
-                  <strong>{s?.caption ?? `장면 ${i + 1}`}</strong>
+                  <strong>{s?.caption || `장면 ${i + 1}`}</strong>
                   {s &&
                     (planOnly ? (
                       <small>
@@ -2137,9 +2179,10 @@ export default function CharacterStudio({ c }: { c: Controller }) {
                     ) : (
                       <>
                         {singleVideo && <small>15초 전체 영상</small>}
+                        {showImage && <small>확정 이미지 · 클릭하여 크게 보기</small>}
                         {clip?.dependencyStopReason ? (
                           <small role="status">{clip.dependencyStopReason === "parent_failed" ? "앞 장면 실패로 중단" : "작업 실패로 연결 보류"}</small>
-                        ) : <State value={clip?.state ?? "pending"} />}
+                        ) : <State value={clip?.state === "not_submitted" || (!clip && showImage) ? "영상 생성 전" : (clip?.state === "waiting_review" ? "앞 장면 검토 대기" : clip?.state === "waiting_dependency" ? "앞 장면 연결 대기" : clip?.state ?? "pending")} />}
                       </>
                     ))}
                 </button>
@@ -2147,13 +2190,13 @@ export default function CharacterStudio({ c }: { c: Controller }) {
             })}
           </div>
         </section>}
-        {scenePreview && safeMedia(scenePreview.url) && (
+        {scenePreview && (scenePreview.image ? safeSceneImage(scenePreview.url) : safeMedia(scenePreview.url)) && (
           <CharacterDialog
-            title={`${scenePreview.title} · ${scenePreview.seconds}초`}
+            title={`${scenePreview.title} · ${scenePreview.image ? "확정 이미지" : `${scenePreview.seconds}초`}`}
             busy={false}
             onClose={() => setScenePreview(null)}
           >
-            <video
+            {scenePreview.image ? <img src={scenePreview.url} alt={`${scenePreview.title} 확정 이미지`} style={{display:"block",width:"100%",maxHeight:"70vh",objectFit:"contain"}}/> : <video
               src={scenePreview.url}
               controls
               autoPlay
@@ -2166,7 +2209,7 @@ export default function CharacterStudio({ c }: { c: Controller }) {
                 maxHeight: "70vh",
                 objectFit: "contain",
               }}
-            />
+            />}
           </CharacterDialog>
         )}
         {history && (
@@ -2344,4 +2387,14 @@ export default function CharacterStudio({ c }: { c: Controller }) {
       </div>
     </>
   );
+}
+
+export default function CharacterStudio({c}:{c:Controller}) {
+  const [mode,setMode]=useState(()=>new URLSearchParams(location.search).has('precision')?'precision':'fast');
+  const [precisionVisited,setPrecisionVisited]=useState(mode==='precision');
+  return <><div className="precision-mode-switch"><a href="/studio/automation?create=character-shorts" className="character-auto-entry"><Sparkles size={16}/>AI 캐릭터 자동 제작 예약</a><label>
+    <input type="checkbox" checked={mode==='precision'} onChange={e=>{if(e.target.checked)setPrecisionVisited(true);setMode(e.target.checked?'precision':'fast');}}/>
+    장면 이미지를 먼저 검토
+  </label></div><div hidden={mode!=='fast'}><FastCharacterStudio c={c}/></div>
+  {precisionVisited&&<div hidden={mode!=='precision'}><CharacterPrecision c={c}/></div>}</>;
 }

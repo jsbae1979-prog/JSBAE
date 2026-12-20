@@ -5,7 +5,7 @@ import vm from 'node:vm';
 
 
 const source=fs.readFileSync(new URL('../frontend/src/studio/TopThreeFeeds.tsx',import.meta.url),'utf8');
-const body=source.slice(source.indexOf('  async function runSettings('),source.indexOf('  const [regenerate, setRegenerate]'));
+const body=source.slice(source.indexOf('  async function runSettings('),source.indexOf('  async function runCostApproved('));
 assert.ok(body.includes('async function runSettings('));
 const script=body.replace('edit?:Item','edit').replaceAll('(x:Item)','(x)');
 function fixture({limit='3',failure=false,approved=true}={}){

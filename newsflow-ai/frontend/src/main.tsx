@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
+import PublishingHistory from "./studio/management/PublishingHistory";
 import { createRoot } from "react-dom/client";
 import {
   House,
@@ -42,14 +43,20 @@ import Workbench from "./studio/Workbench";
 import TrendStudio from "./studio/core/TrendStudio";
 import StopNotice from "./studio/StopNotice";
 import { Thumbnail } from "./studio/Thumbnail";
-import { characterReferenceThumbnail, status as studioStatus } from "./studio/contracts";
+import { publicationLabel, recentCards } from "./studio/projectPublication";
+import { characterReferenceThumbnail, safeMedia, status as studioStatus } from "./studio/contracts";
 
-type Kind = "news" | "character" | "image";
+type Kind = "news" | "character" | "image" | "trend" | "image_video";
 type Project = {
   id: string;
   title: string;
   kind: Kind;
   technicalStatus: string;
+  publishedPlatforms?: string[];
+  publishedAt?: string;
+  publishedUrl?: string;
+  publicationOnly?: boolean;
+  activityAt?: string;
   contentReviewStatus: string;
   publishApprovalStatus: string;
   updatedAt: string;
@@ -69,6 +76,7 @@ type Workspace = {
     running: number;
     ready: number;
     publishDrafts: number;
+    published: number;
     total: number;
   };
   today: {
@@ -78,6 +86,7 @@ type Workspace = {
     failed: number;
     unknown: number;
     total: number;
+    items?: Pick<Project, "id" | "title" | "kind" | "technicalStatus" | "updatedAt">[];
   };
   services: {
     id: string;
@@ -119,6 +128,16 @@ const TYPES = [
     ],
     href: "/character",
     tag: "일관된 캐릭터, 새로운 이야기",
+  },
+  {
+    id: "trend" as Kind,
+    title: "트렌드 쇼츠",
+    subtitle: "인기 영상에서 아이디어를 찾아 새 쇼츠 제작",
+    art: 4,
+    icon: Sparkles,
+    features: ["유튜브 제목·조회수 참고", "새 스토리와 장면 기획", "영상·내레이션·자막 자동 제작"],
+    href: "/studio/create/trend",
+    tag: "트렌드에서 새로운 이야기로",
   },
   {
     id: "image" as Kind,
@@ -247,7 +266,13 @@ function App() {
   const [data, setData] = useState<Workspace | null>(null);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
-  const [collapsed, setCollapsed] = useState(false);
+  const [collapsed, setCollapsed] = useState(() => window.matchMedia('(max-width: 1200px)').matches);
+  useEffect(() => {
+    const compact = window.matchMedia("(max-width: 1200px)");
+    const onChange = () => setCollapsed(compact.matches);
+    compact.addEventListener("change", onChange);
+    return () => compact.removeEventListener("change", onChange);
+  }, []);
   const [query, setQuery] = useState("");
   const [kind, setKind] = useState("all");
   const [display, setDisplay] = useState<"grid" | "list">("grid");
@@ -257,29 +282,33 @@ function App() {
   } | null>(null);
   const modal = useRef<HTMLDialogElement>(null);
   const search = useRef<HTMLInputElement>(null);
-  const previousPage = useRef(page);
+  const workspaceRead = useRef<AbortController | null>(null);
+  const needsWorkspace = page === "dashboard" || page === "create" || !!query.trim();
   async function load() {
+    workspaceRead.current?.abort();
+    const controller = new AbortController();
+    workspaceRead.current = controller;
     setLoading(true);
     setError("");
     try {
       const r = await fetch("/api/studio/workspace", {
         credentials: "same-origin",
         cache: "no-store",
+        signal: controller.signal,
       });
       if (!r.ok) throw Error("작업 정보를 불러오지 못했습니다.");
       const x: Workspace = await r.json();
       if (x.schemaVersion !== 1 || !Array.isArray(x.projects))
         throw Error("화면 데이터 형식을 확인하세요.");
-      setData(x);
+      if (!controller.signal.aborted) setData(x);
     } catch (e) {
-      setError(e instanceof Error ? e.message : "연결을 확인하세요.");
+      if (!controller.signal.aborted) setError(e instanceof Error ? e.message : "연결을 확인하세요.");
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted) setLoading(false);
     }
   }
   useEffect(() => {
-    void load();
-    const pop = () => setPage(routePage());
+    const pop = () => { setPage(routePage()); setRouteVersion(v => v + 1); };
     window.addEventListener("popstate", pop);
     const key = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
@@ -294,15 +323,11 @@ function App() {
     };
   }, []);
   useEffect(() => {
-    const changed = previousPage.current !== page;
-    previousPage.current = page;
-    if (changed && ["create", "dashboard"].includes(page)) {
-      // Library removal/restoration may have changed the active workspace while
-      // this top-level shell stayed mounted during studio navigation.
-      setData(null);
-      void load();
-    }
-  }, [page]);
+    setError("");
+    if (needsWorkspace) void load();
+    else setLoading(false);
+    return () => workspaceRead.current?.abort();
+  }, [page, needsWorkspace]);
   useEffect(() => {
     if (dialog && !modal.current?.open) modal.current?.showModal();
     if (!dialog && modal.current?.open) modal.current?.close();
@@ -385,12 +410,12 @@ function App() {
     return (
       <div className={`projects ${display} ${compact ? "compact" : ""}`}>
         {projects.length ? (
-          projects.slice(0, compact ? 4 : 12).map((p) => (
+          recentCards(projects, compact).map((p) => (
             <button
               className="project"
               key={p.id}
               onClick={() =>
-                info(
+                p.publicationOnly ? (p.publishedUrl ? window.open(p.publishedUrl, "_blank", "noopener,noreferrer") : location.assign(p.href)) : info(
                   p.title,
                   <>
                     <div className="detail-status">
@@ -405,7 +430,7 @@ function App() {
                       </span>
                       <span>
                         공개 게시:{" "}
-                        {p.publishApprovalStatus === "approved"
+                        {p.publishedPlatforms?.length ? "게시 완료 · " + p.publishedPlatforms.join(" · ") : p.publishApprovalStatus === "approved"
                           ? "별도 승인 기록 있음"
                           : "별도 승인 필요"}
                       </span>
@@ -421,7 +446,7 @@ function App() {
                       p.kind === "image" ? (
                         <img
                           className="verified-image"
-                          src={localHref(p.mediaUrl)}
+                          src={safeMedia(p.mediaUrl) ?? undefined}
                           alt="검토할 생성 이미지"
                         />
                       ) : (
@@ -429,7 +454,7 @@ function App() {
                           className="verified-video"
                           controls
                           preload="metadata"
-                          src={localHref(p.mediaUrl)}
+                          src={safeMedia(p.mediaUrl) ?? undefined}
                         />
                       )
                     ) : (
@@ -437,6 +462,7 @@ function App() {
                         재생할 완성 영상이 없습니다.
                       </p>
                     )}
+                    {p.publishedUrl && <a href={p.publishedUrl} target="_blank" rel="noopener noreferrer">게시물 보기</a>}
                     <LegacyLink href={p.href}>
                       현재 작업 열기 <ArrowRight size={17} />
                     </LegacyLink>
@@ -446,12 +472,12 @@ function App() {
             >
               <div className="project-visual">
                 <Thumbnail
-                  src={p.thumbnailUrl ? localHref(p.thumbnailUrl) : characterReferenceThumbnail(p)}
+                  src={safeMedia(p.thumbnailUrl) ?? characterReferenceThumbnail(p)}
                   alt={`${p.title} · ${p.sourceLabel}`}
                   kind={p.kind}
                 />
                 <span className="type-tag">
-                  {TYPES.find((t) => t.id === p.kind)?.title}
+                  {p.publicationOnly ? "게시한 영상" : p.kind === "image_video" ? "이미지 영상" : TYPES.find((t) => t.id === p.kind)?.title}
                   {!p.thumbnailUrl && characterReferenceThumbnail(p) && " · 참조 이미지"}
                 </span>
                 {synthetic && <span className="sample-tag">합성 자료</span>}
@@ -459,10 +485,11 @@ function App() {
               <div className="project-copy">
                 <strong>{p.title}</strong>
                 <div className="project-meta">
-                  <time>{date(p.updatedAt)}</time>
-                  <span className={`pill ${p.technicalStatus}`}>
+                  <time>{date(p.activityAt ?? p.updatedAt)}</time>
+                  {!!p.publishedPlatforms?.length && <span className="pill success">{publicationLabel(p)}</span>}
+                  {!p.publishedPlatforms?.length && <span className={`pill ${p.technicalStatus}`}>
                     {labels[p.technicalStatus] ?? p.technicalStatus}
-                  </span>
+                  </span>}
                 </div>
               </div>
             </button>
@@ -501,7 +528,14 @@ function App() {
           <button
             key={t.id}
             className={`quick-card ${t.id}`}
-            onClick={() =>
+            onClick={() => {
+              if (t.id === 'trend') {
+                history.pushState({}, '', t.href);
+                setPage('trend');
+                setRouteVersion(x => x + 1);
+                window.scrollTo({top: 0});
+                return;
+              }
               info(
                 `${t.title} 시작하기`,
                 <>
@@ -536,10 +570,24 @@ function App() {
                     </>
                   )}
                 </>,
-              )
-            }
+              );
+            }}
           >
-            <img src={art(t.art)} className="feature-art" alt="" />
+            {t.id === "trend" ? (
+              <svg className="feature-art trend-art" viewBox="0 0 240 240" aria-hidden="true">
+                <defs>
+                  <linearGradient id="trend-screen" x1="0" y1="0" x2="1" y2="1"><stop stopColor="#74f5db" /><stop offset="1" stopColor="#087c9c" /></linearGradient>
+                </defs>
+                <circle cx="142" cy="112" r="93" fill="#64edd0" opacity=".14" />
+                <rect x="64" y="26" width="115" height="180" rx="19" fill="#053f59" stroke="#99ffeb" strokeWidth="3" transform="rotate(8 121 116)" />
+                <rect x="76" y="43" width="91" height="132" rx="10" fill="url(#trend-screen)" transform="rotate(8 121 109)" />
+                <path d="M106 78l42 29-42 23z" fill="#fff" opacity=".94" />
+                <path d="M25 166l33-29 26 12 37-37" fill="none" stroke="#ffe29a" strokeWidth="7" strokeLinecap="round" strokeLinejoin="round" />
+                <path d="M111 112h12v12" fill="none" stroke="#ffe29a" strokeWidth="6" strokeLinecap="round" />
+                <circle cx="185" cy="54" r="16" fill="#f5ce62" /><path d="M185 44v20M175 54h20" stroke="#fff" strokeWidth="3" strokeLinecap="round" />
+                <circle cx="189" cy="158" r="8" fill="#9effe2" opacity=".8" />
+              </svg>
+            ) : <img src={art(t.art)} className="feature-art" alt="" />}
             <div className="quick-copy">
               {full && <span className="eyebrow">{t.tag}</span>}
               <h3>{t.title}</h3>
@@ -568,6 +616,7 @@ function App() {
     );
   }
   const stats = data?.stats;
+  const publishingSection = new URLSearchParams(location.search).get("section");
   const today = data?.today;
   const todayTotal = today?.total ?? 0;
   const todayDone = today?.done ?? 0;
@@ -663,7 +712,7 @@ function App() {
                     </button>
                   ))
                 ) : (
-                  <p>검색된 보관 프로젝트가 없습니다.</p>
+                  <p>{loading ? "프로젝트를 검색하고 있습니다." : "검색된 보관 프로젝트가 없습니다."}</p>
                 )}
               </div>
             )}
@@ -785,8 +834,15 @@ function App() {
                       icon: Clock3,
                       label: "게시 초안",
                       value: stats?.publishDrafts,
-                      href: "/publishing",
+                      href: "/publishing?section=drafts",
                       cls: "pink",
+                    },
+                    {
+                      icon: Clock3,
+                      label: "게시 완료",
+                      value: stats?.published,
+                      href: "/publishing?section=published",
+                      cls: "cyan",
                     },
                     {
                       icon: FileText,
@@ -847,7 +903,14 @@ function App() {
                     <button
                       className="text-button"
                       aria-label="오늘 작업 상태 자세히"
-                      onClick={() => bridge("작업 현황", "/?show=tasks")}
+                      onClick={() => info("오늘의 작업 상태", <>
+                        <p>오늘 변경된 제작 작업 {today?.total ?? 0}개입니다.</p>
+                        {today?.items?.length ? <ul className="today-detail-list">
+                          {today.items.map(item => <li key={item.id}>
+                            <strong>{item.title}</strong><span>{item.kind === 'image_video' ? '이미지 영상' : item.kind === 'news' ? '뉴스 쇼츠' : item.kind === 'trend' ? '트렌드 쇼츠' : item.kind === 'character' ? '캐릭터 쇼츠' : '이미지'} · {labels[item.technicalStatus] ?? '상태 확인'} · {date(item.updatedAt)}</span>
+                          </li>)}
+                        </ul> : <p>오늘 변경된 작업이 없습니다.</p>}
+                      </>)}
                     >
                       자세히 보기 <ChevronRight size={14} />
                     </button>
@@ -1013,7 +1076,7 @@ function App() {
                   <span className="eyebrow">CONTENT CREATION</span>
                   <h1>어떤 콘텐츠를 만들까요?</h1>
                   <p>
-                    뉴스, 캐릭터, 이미지. 아이디어에 맞는 제작실을 선택하세요.
+                    뉴스, 캐릭터, 트렌드, 이미지. 아이디어에 맞는 제작실을 선택하세요.
                   </p>
                 </div>
                 <span className="creation-mark">
@@ -1048,6 +1111,7 @@ function App() {
                   {[
                     ["all", "전체"],
                     ["news", "뉴스 쇼츠"],
+                    ["trend", "트렌드 쇼츠"],
                     ["character", "캐릭터 쇼츠"],
                     ["image", "이미지"],
                   ].map(([id, label]) => (
@@ -1070,6 +1134,8 @@ function App() {
                 </span>
               </div>
             </div>
+          ) : page === "publishing" && (publishingSection === "drafts" || publishingSection === "published") ? (
+            <PublishingHistory key={publishingSection} section={publishingSection} />
           ) : page === "trend" ? (
             <TrendStudio onNavigate={go} />
           ) : (

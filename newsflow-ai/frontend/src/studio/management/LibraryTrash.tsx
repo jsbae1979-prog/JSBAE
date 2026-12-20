@@ -17,15 +17,34 @@ export default function LibraryTrash({c,items,title,legacy=false,restore}:{
   function close(){if(!sending.current){setPending(null);setMessage('');}}
   async function purge(){
     if(sending.current||!available||!pending?.length)return;
-    const ids=pending.map(id);sending.current=true;setBusy(true);setMessage('');
+    const targets=pending;const removed:string[]=[];const failures:{item:Item;reason:string}[]=[];
+    sending.current=true;setBusy(true);setMessage('');
     try{
-      const response=await fetch('/api/studio/library/purge',{method:'POST',credentials:'same-origin',
-        body:new URLSearchParams({items:JSON.stringify(ids),confirm:'true',csrf_token:c.view?.csrfToken??''})});
-      const result=await response.json().catch(()=>({}));
-      if(!response.ok)throw Error(typeof result.detail==='string'?result.detail:'삭제 결과를 확인하지 못했습니다. 목록을 새로고침하세요.');
-      if(!Array.isArray(result.purged)||result.purged.length!==ids.length||new Set(result.purged).size!==ids.length||!result.purged.every((x:unknown)=>typeof x==='string'&&ids.includes(x)))throw Error('삭제 결과가 불명확합니다. 자동 재요청하지 않습니다.');
-      setHidden(old=>[...new Set([...old,...ids])]);setSelected(old=>old.filter(x=>!ids.includes(x)));setPending(null);
-      setMessage(`${ids.length}개를 완전 삭제했습니다.`);await c.load();
+      for(const item of targets){
+        const itemId=id(item);
+        try{
+          const response=await fetch('/api/studio/library/purge',{method:'POST',credentials:'same-origin',
+            body:new URLSearchParams({items:JSON.stringify([itemId]),confirm:'true',csrf_token:c.view?.csrfToken??''})});
+          const result=await response.json().catch(()=>({}));
+          if(!response.ok){
+            if(response.status>=500)throw Error('삭제 결과를 확인할 수 없어 남은 항목은 전송하지 않았습니다.');
+            failures.push({item,reason:typeof result.detail==='string'?result.detail:'삭제 상태를 확인해 주세요.'});continue;
+          }
+          if(!Array.isArray(result.purged)||result.purged.length!==1||result.purged[0]!==itemId)
+            throw Error('삭제 결과가 불명확합니다. 남은 항목은 전송하지 않았습니다.');
+          removed.push(itemId);
+        }catch(error){
+          failures.push({item,reason:error instanceof Error?error.message:'삭제 결과를 확인해 주세요.'});
+          for(const remaining of targets.slice(targets.indexOf(item)+1)) failures.push({item:remaining,reason:'요청하지 않음'});
+          break;
+        }
+      }
+      setHidden(old=>[...new Set([...old,...removed])]);setSelected(old=>old.filter(x=>!removed.includes(x)));
+      if(failures.length){
+        setPending(failures.map(x=>x.item));
+        setMessage(`${removed.length}개 삭제 완료 · ${failures.length}개 확인 필요. `+failures.map(x=>`${x.item.title??x.item.key}: ${x.reason}`).join(' / '));
+      }else{setPending(null);setMessage(`${removed.length}개를 완전 삭제했습니다.`);}
+      await c.load();
     }catch(error){setMessage(error instanceof Error?error.message:'삭제 결과를 확인하지 못했습니다. 자동 재요청하지 않습니다.');}
     finally{sending.current=false;setBusy(false);}
   }
@@ -49,7 +68,7 @@ export default function LibraryTrash({c,items,title,legacy=false,restore}:{
     <dialog className="mg-library-delete-dialog" ref={dialog} aria-label="선택 콘텐츠 완전 삭제"
       onCancel={e=>{e.preventDefault();close();}} onClose={()=>{if(!sending.current)setPending(null);}}>
       <h2>선택 콘텐츠 완전 삭제</h2>
-      <p>선택한 원본 이미지·영상 파일을 삭제하며 앱에서 복원할 수 없습니다. 생성·비용·승인·게시 이력과 기존 백업은 보존합니다.</p>
+      <p>선택한 이미지·영상 파일을 삭제하며 앱에서 복원할 수 없습니다. 다른 작업이 공유하는 파일과 생성·비용·게시 기록은 보존합니다.</p>
       <strong>선택한 항목 {pending?.length??0}개</strong>
       <ul>{pending?.map(x=><li key={id(x)}>{x.title??x.key}</li>)}</ul>
       {message&&<p role="alert" className="mg-alert">{message}</p>}

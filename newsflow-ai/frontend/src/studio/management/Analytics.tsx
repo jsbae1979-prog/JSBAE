@@ -30,6 +30,7 @@ export default function Analytics({ c }: { c: Controller }) {
     [account, setAccount] = useState("all"),
     [query, setQuery] = useState(""),
     [period, setPeriod] = useState("all"),
+    [usagePage, setUsagePage] = useState(1),
     [id, setId] = useState("");
   const accounts = c.publishing?.collections?.accounts ?? [],
     projects = c.view?.publishedProjects ?? [],
@@ -51,20 +52,12 @@ export default function Analytics({ c }: { c: Controller }) {
     reserved = requests.filter((x) =>
       ["reserved", "unknown"].includes(x.status),
     );
-  const knownTokens = usage
-    .map((x) => finite(x.total_tokens))
-    .filter((v): v is number => v !== null);
-  const totalTokens = knownTokens.reduce((a, b) => a + b, 0);
-  const series = Object.entries(
-    usage.reduce((a: Record<string, number>, x: Item) => {
-      const n = finite(x.total_tokens);
-      if (n !== null) {
-        const day = String(x.created_at).slice(0, 10);
-        a[day] = (a[day] ?? 0) + n;
-      }
-      return a;
-    }, {}),
-  ).sort(([a], [b]) => a.localeCompare(b));
+  const days = c.list("usageDays").filter(row => withinPeriod(row.day, period));
+  const totalTokens = days.reduce((sum, row) => sum + row.tokens, 0);
+  const usageCount = days.reduce((sum, row) => sum + row.count, 0);
+  const series: [string, number][] = days.filter(row=>row.known > 0).map(row=>[row.day, row.tokens]);
+  const pageCount = Math.max(1, Math.ceil(usage.length / 10));
+  const page = Math.min(pageCount, usagePage);
   const max = Math.max(1, ...series.map(([, n]) => Number(n))),
     points = series
       .map(([, n], i) =>
@@ -91,7 +84,7 @@ export default function Analytics({ c }: { c: Controller }) {
           <span>
             기록된 AI 사용량
             <strong>
-              {knownTokens.length
+              {days.some(row => row.known > 0)
                 ? totalTokens.toLocaleString("ko-KR") + " tokens"
                 : "기록 없음"}
             </strong>
@@ -131,7 +124,7 @@ export default function Analytics({ c }: { c: Controller }) {
               <button
                 key={v}
                 aria-selected={period === v}
-                onClick={() => setPeriod(v)}
+                onClick={() => {setPeriod(v);setUsagePage(1);}}
               >
                 {t}
               </button>
@@ -295,7 +288,7 @@ export default function Analytics({ c }: { c: Controller }) {
                 <div className="mg-mini-stats">
                   <div>
                     <small>사용량 기록</small>
-                    <strong>{usage.length}</strong>
+                    <strong>{usageCount}</strong>
                   </div>
                   <div>
                     <small>결과 불명·예약</small>
@@ -317,7 +310,7 @@ export default function Analytics({ c }: { c: Controller }) {
               </Panel>
             </div>
           </div>
-          <Panel title="AI 사용량 · 비용 근거">
+          <Panel title="AI 사용량 · 비용 근거" tools={<small>최근 {usage.length}건</small>}>
             <div className="mg-table-scroll">
               <table>
                 <thead>
@@ -329,7 +322,7 @@ export default function Analytics({ c }: { c: Controller }) {
                   </tr>
                 </thead>
                 <tbody>
-                  {usage.map((x) => (
+                  {usage.slice((page-1)*10,page*10).map((x) => (
                     <tr key={x.id}>
                       <td>
                         {x.provider}
@@ -348,6 +341,7 @@ export default function Analytics({ c }: { c: Controller }) {
                 </tbody>
               </table>
             </div>
+            {pageCount > 1 && <nav aria-label="사용량 페이지" className="mg-actions"><button disabled={page===1} onClick={()=>setUsagePage(page-1)}>이전</button><span>{page} / {pageCount}</span><button disabled={page===pageCount} onClick={()=>setUsagePage(page+1)}>다음</button></nav>}
             <Action c={c} id="social_collect">
               성과 조회 범위 · 승인 확인
             </Action>
