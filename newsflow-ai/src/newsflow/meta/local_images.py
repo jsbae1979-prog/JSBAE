@@ -7,6 +7,8 @@ import time
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler
 
+from newsflow.news.rss_adapter import ErrorKind, FeedError
+
 from .contracts import MetaError
 from .media import validate_media
 from .storage import transfer
@@ -98,7 +100,18 @@ class LocalImageSession:
                 path = "/image/" + secrets.token_hex(32) + ".jpg"
                 self.images[path] = bytes(raw)  # Immutable snapshot; no public filesystem access.
             url = self.origin + path
-            received = self.verify("GET", url)
+            # A new tunnel hostname can precede DNS propagation. Repeat only
+            # this read-only verification, never a Meta submission or upload.
+            for attempt in range(7):
+                try:
+                    received = self.verify("GET", url)
+                    break
+                except FeedError as error:
+                    if error.kind != ErrorKind.DNS or attempt == 6:
+                        raise
+                    time.sleep(5)
+                    if not self.bridge or not self.bridge.alive():
+                        raise MetaError("media") from None
             if sha256(received).hexdigest() != expected_sha:
                 raise MetaError("media")
             return url

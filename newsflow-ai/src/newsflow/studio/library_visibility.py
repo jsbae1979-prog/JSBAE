@@ -104,7 +104,7 @@ class LibraryVisibility:
         if removing and status in ACTIVE:
             raise LibraryVisibilityError('busy')
         return {'id': identifier, 'title': str(title), 'kind': kind, 'state': 'hidden',
-                'originalStatus': status, 'purgeable': kind not in {'feed', 'character-studio'}}
+                'originalStatus': status, 'purgeable': kind != 'character-studio'}
 
     def change(self, items, *, hidden):
         # Reversible library markers only. Permanent purge does not accept studio project IDs.
@@ -153,6 +153,6 @@ class LibraryVisibility:
                 detail = row.detail if isinstance(row.detail, dict) else {}
                 if detail.get('state')=='purged':continue
                 result.append({'id': identifier, 'title': str(detail.get('title', '보관한 콘텐츠')),
-                               **({'purgeable': False} if identifier.startswith(('feed:', 'character-studio:')) else {}), 'kind': identifier.split(':', 1)[0], 'updatedAt': row.created_at.isoformat(),
+                               'purgeable': not identifier.startswith('character-studio:'), 'kind': identifier.split(':', 1)[0], 'updatedAt': row.created_at.isoformat(),
                                'technicalStatus': detail.get('state') if detail.get('state') in {'purging','purge_failed'} else 'hidden'})
             return result

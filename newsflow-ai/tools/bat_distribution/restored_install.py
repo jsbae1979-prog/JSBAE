@@ -62,7 +62,8 @@ class RestoredRequests:
     MEDIA = re.compile(r'/(?:video/jobs/[0-9]+/(?:file|thumbnail)|image-posts/[0-9]+/file|'
                        r'image-studio/[0-9]+/file|api/studio/characters/[a-f0-9]{32}/reference|'
                        r'character/[a-f0-9]{32}/(?:reference|file)|'
-                       r'video/tts/voices/[A-Za-z0-9_-]+/sample|voices/preview/preview-[A-Za-z0-9_.-]+)\Z')
+                       r'video/tts/voices/[A-Za-z0-9_-]+/sample|voices/preview/preview-[A-Za-z0-9_.-]+|'
+                       r'api/trend/thumbnails/[A-Za-z0-9_-]{11})\Z')
     def __init__(self, app):
         self.app = app
         self.refused = 0

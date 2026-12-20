@@ -1,7 +1,7 @@
 """Rules that keep AI-generated scenes from being mistaken for real news footage.
 
 Four layers, none optional: a style guard appended to every prompt, a refusal of prompts that
-ask for footage-like realism or real-person likeness, a burned-in label on every generated
+claim real-event recordings or real-person likeness, a burned-in label on every generated
 scene, and a human review of each clip's relation to the news before final composition.
 """
 
@@ -13,9 +13,9 @@ import unicodedata
 PROMPT_MAX_CHARS = 600
 # Appended to every prompt sent to a provider (shown in the GUI; the user cannot remove it).
 STYLE_GUARD = (
-    "Stylized abstract illustration for a news briefing background. "
-    "Not photorealistic, not documentary or news footage, no real people, no faces, "
-    "no real places or landmarks, no logos, no on-screen text."
+    "Clearly fictional illustrative B-roll for a news briefing, with a visual style suited to the scene. "
+    "Not a recording of a real event or location; no real people, faces, landmarks, logos, or on-screen text. "
+    "Keep the scene geometry and objects consistent throughout the shot; no transformations or scene changes."
 )
 SCENE_LABEL = "AI 생성 장면 · 실제 현장 영상 아님"
 VIDEO_NOTICE = "이 영상의 일부 장면은 AI로 생성한 연출 화면이며 실제 사건 현장이 아닙니다."
@@ -23,12 +23,11 @@ DEFAULT_PROMPT = "뉴스 브리핑 배경용 추상 모션 그래픽"
 
 # Phrases that request footage-like realism, a recording device or a real person's likeness.
 _BLOCKED = (
-    "실제 영상", "실제 현장", "현장 영상", "현장 화면", "보도 영상", "뉴스 영상", "뉴스 화면", "실사",
+    "실제 영상", "실제 현장", "현장 영상", "현장 화면", "보도 영상", "뉴스 영상", "뉴스 화면",
     "다큐멘터리 영상", "cctv", "블랙박스", "몰래카메라", "보디캠", "바디캠", "목격 영상", "생중계", "속보 화면",
     "딥페이크", "얼굴 합성", "실존 인물", "대통령", "총리", "real footage", "news footage", "actual footage",
     "documentary footage", "archival footage", "raw footage", "eyewitness", "bodycam", "body cam", "body-cam",
-    "dashcam", "dash cam", "security camera", "surveillance", "live broadcast", "breaking news", "photorealistic",
-    "photo-realistic", "hyperrealistic", "hyper-realistic", "realistic footage", "deepfake", "face swap",
+    "dashcam", "dash cam", "security camera", "surveillance", "live broadcast", "breaking news", "deepfake", "face swap",
     "lookalike", "look-alike",
 )
 

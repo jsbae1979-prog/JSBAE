@@ -1,9 +1,9 @@
 """Google News + Trends selection inside the existing news screen and AI review flow."""
 from __future__ import annotations
 
-from copy import deepcopy
 import hashlib
 import json
+from copy import deepcopy
 
 from fastapi import APIRouter, Form, HTTPException, Request
 from fastapi.responses import JSONResponse
@@ -176,7 +176,23 @@ def import_rss(request: Request, rss_xml: str = Form(max_length=20000), permissi
     return go("/news#curation")
 
 
-def _once(request: Request, identity: list, callback, *, retry_preflight=False, retry_failed_run_id=None) -> dict:
+def _script_unsent_retry(run, session):
+    """A fresh user click may retry only a finished, proven pre-reservation block."""
+    from sqlalchemy import select
+    from newsflow.db.models import APIRequestReservation
+    if not run or run.kind != 'script' or run.status != 'failed' or not run.finished_at:
+        return False
+    reservation = session.scalar(select(APIRequestReservation).where(
+        APIRequestReservation.request_id == f'intelligence:{run.id}'))
+    if run.message == '진행 중이거나 결과 불명인 API 요청이 있어 새 호출을 차단합니다.':
+        return reservation is None
+    return (isinstance(run.result, dict) and run.result.get('dispatch_state') == 'not_sent'
+            and (reservation is None or (reservation.status == 'failed'
+                 and reservation.usage == {'prompt_tokens':0,'completion_tokens':0,'search_calls':0})))
+
+
+def _once(request: Request, identity: list, callback, *, retry_preflight=False, retry_failed_run_id=None,
+          retry_known_script_failure=False) -> dict:
     """Durable claim before calling. Repeated submits/restarts reuse the record, never the request."""
     sessions = request.app.state.sessions
     digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:36]
@@ -205,9 +221,21 @@ def _once(request: Request, identity: list, callback, *, retry_preflight=False, 
                         and retryable_run(run, session))
                     if retry_failed_run_id is not None and not confirmed_retry:
                         raise HTTPException(409, "요청 상태가 바뀌었습니다. 현재 작업을 확인한 뒤 다시 선택하세요.")
+                    script_retry = (identity[0] == 'script' and record.get('status') == 'failed'
+                                    and _script_unsent_retry(run, session))
+                    from newsflow.db.models import APIRequestReservation
+                    from sqlalchemy import select
+                    reservation = session.scalar(select(APIRequestReservation).where(
+                        APIRequestReservation.request_id == f'intelligence:{run.id}')) if run else None
+                    known_script_failure = (retry_known_script_failure and identity[0] == 'script'
+                        and record.get('status') == 'failed' and run is not None
+                        and run.kind == 'script' and run.status == 'failed' and run.finished_at is not None
+                        and reservation is not None and reservation.status == 'failed'
+                        and isinstance(reservation.usage, dict)
+                        and all(type(reservation.usage.get(k)) is int for k in ('prompt_tokens', 'completion_tokens', 'search_calls')))
                     pre_dispatch_script = (identity[0] == 'script' and record.get('status') == 'failed'
                                            and not record.get('run_id'))
-                    if not old_script and not pre_dispatch_script and not confirmed_retry and not (retry_preflight and identity[0] == 'analysis' and not_sent):
+                    if not old_script and not pre_dispatch_script and not confirmed_retry and not (retry_preflight and identity[0] == 'analysis' and not_sent) and not script_retry and not known_script_failure:
                         raise HTTPException(409, "이전 요청이 진행 중이거나 전송 결과를 확인해야 합니다. 중복 과금 방지를 위해 다시 전송하지 않았습니다.")
                     history = [*record.get('history', []), {k:v for k,v in record.items() if k != 'history'}]
                     existing.value = json.dumps({'status':'running', 'kind':identity[0], 'history':history,
@@ -322,7 +350,8 @@ def analyze(request: Request, collection_context_id: int = Form(ge=1), consent: 
 
 @router.post("/news/curation/generate")
 def generate(request: Request, analysis_id: int = Form(ge=1), rank: int = Form(ge=1, le=10),
-             duration: int | None = Form(None), consent: bool = Form(False)):
+             duration: int | None = Form(None), consent: bool = Form(False), automatic_result: bool = Form(False),
+             retry_known_script_failure: bool = Form(False)):
     from dataclasses import asdict, replace
     from newsflow.intelligence.news_running_time import coverage
     from newsflow.shortform import allowed_duration, read as read_shortform
@@ -350,12 +379,15 @@ def generate(request: Request, analysis_id: int = Form(ge=1), rank: int = Form(g
                        lambda remember: {"draft_id": (request.app.state.news_analysis_access.service(request)
                            if hasattr(request.app.state, 'news_analysis_access') else service(request)).generate(
                            analysis_id, duration, provider, True, Options(model, timeout=60, max_tokens=2200),
-                           article_ids=ids, on_run=remember, shortform_profile=short_profile)})
+                           article_ids=ids, on_run=remember, shortform_profile=short_profile)},
+                       retry_known_script_failure=retry_known_script_failure and automatic_result)
         from newsflow.intelligence.news_source_review import verify_saved
         access = getattr(request.app.state, "news_analysis_access", None)
         verify_saved(access.service(request) if access else service(request), result["draft_id"])
     except (IntelligenceError, ValueError) as exc:
         raise HTTPException(422, str(exc)) from None
+    if automatic_result:
+        return JSONResponse({"draft_id": result["draft_id"]})
     return go(f"/ai?draft_id={result['draft_id']}")
 
 

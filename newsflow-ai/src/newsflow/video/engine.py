@@ -253,8 +253,7 @@ def prepare_audio(plan: RenderPlan, work: Path, tts: TTSProvider, cancel: Event,
             else:
                 fitted = [math.ceil((a + (0.35 if i == len(measured)-1 else 0.1))*30)/30 for i,a in enumerate(measured)]
             timing_limit = 60 if plan.auto_story_timing else plan.duration
-            minimum = 0 if plan.auto_story_timing else 15
-            if not 0 < sum(fitted) <= timing_limit + .001 or sum(fitted) < minimum:
+            if not 0 < sum(fitted) <= timing_limit + .001:
                 raise RenderError("실제 음성 분량이 목표 길이를 초과합니다. 대본을 검토하세요. 자동 재생성하지 않습니다.", kind="audio_review")
         else:
             fitted = fit_api_timings(measured, plan.duration)
@@ -1224,4 +1223,3 @@ class FFmpegAdapter:
         from .quality_summary import summarize
         metadata["automatic_quality"] = summarize(metadata)
         return final, metadata
-

@@ -113,7 +113,7 @@ def document(session, settings, rows, context):
             'context_fingerprint': fingerprint(context)}
 
 
-def preview(service, authoring, job_id):
+def preview(service, authoring, job_id, *, cost_confirmation=False):
     """No key(), API call, approval save, reservation, or job mutation."""
     empty = {'token': '', 'count': 0, 'held_usd': '0'}
     try:
@@ -128,6 +128,8 @@ def preview(service, authoring, job_id):
             key = store.status() if store else {}
             now = utcnow()
             reasons = _reasons(settings, key, 'script', now, fake=budget.test_only)
+            if cost_confirmation:
+                reasons=[reason for reason in reasons if reason!='1회 실행 비용 한도 필요']
             if reasons:
                 if not key.get('configured'):
                     raise ReviewBlocked('key')
@@ -141,7 +143,7 @@ def preview(service, authoring, job_id):
                 raise ReviewBlocked('settings')
             upper = budget._cost({'prompt_tokens': MAX_REQUEST_BYTES, 'completion_tokens': 4000,
                                   'search_calls': 0}, _prices(settings))
-            if upper > min(settings.request_limit_usd, Decimal(context['episode_limit'])):
+            if not cost_confirmation and upper > min(settings.request_limit_usd, Decimal(context['episode_limit'])):
                 raise ReviewBlocked('limit')
             state = document(session, settings, rows, context)
             # Do not repeat an already recorded exact-journal review for a

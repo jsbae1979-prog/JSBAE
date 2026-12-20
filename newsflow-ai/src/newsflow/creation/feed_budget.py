@@ -14,6 +14,10 @@ class FeedBudget(FeedCosts):
         return fn() if fn else None
 
     def apply_settings(self,row):
+        existing=row.options.get('costs',{})
+        if existing.get('approval',{}).get('source')=='explicit_estimate':
+            self.quote(row)
+            return deepcopy(existing)
         limit=self.standing_limit()
         if not limit:return None
         prepared=deepcopy(row)
@@ -69,20 +73,40 @@ class FeedBudget(FeedCosts):
     def blocked(self,state):
         for r in state.get('reservations',[]):
             if r.get('billingStatus') in {'unconfirmed','usage_unconfirmed'}:
+                if (state.get('approval',{}).get('source')=='explicit_estimate'
+                        and r.get('billingStatus')=='usage_unconfirmed' and r.get('generationStatus')=='success'):
+                    continue
                 return '이전 요청의 사용량을 확인할 수 없어 다음 생성을 중단했습니다.'
-            if r.get('overReserve'):
+            if r.get('overReserve') and state.get('approval',{}).get('source')!='explicit_estimate':
                 return '응답 사용량 비용이 계획 예산을 넘었습니다. 다음 생성은 중단했습니다.'
         return None
 
     def approve(self,row,quote_hash,limit,consent):
         reason=self.blocked(row.options.get('costs',{}))
         if reason:raise PublishingError(reason)
+        if limit=='estimate_only':
+            if consent is not True: raise PublishingError('표시된 예상 비용과 생성에 동의하세요.')
+            quote=self.quote(row)
+            if quote_hash!=quote['hash']: raise PublishingError('예상 비용이 변경됐습니다. 다시 확인하세요.')
+            state=deepcopy(row.options['costs'])
+            state['approval']={'quoteHash':quote_hash,'source':'explicit_estimate'}
+            return state
         return super().approve(row,quote_hash,limit,consent)
 
     def reserve(self,row,item):
         reason=self.blocked(row.options.get('costs',{}))
         if reason:raise PublishingError(reason)
-        state=super().reserve(row,item)
+        if row.options.get('costs',{}).get('approval',{}).get('source')=='explicit_estimate':
+            quote=self.quote(row);state=deepcopy(row.options['costs'])
+            if state.get('approval',{}).get('quoteHash')!=quote['hash']: raise PublishingError('이번 이미지 제작 비용을 먼저 승인하세요.')
+            key=f"{row.id}:{item['rank']}:{item['attempt']}"
+            if any(r['requestKey']==key for r in state['reservations']): raise PublishingError('이미 접수된 요청입니다. 결과를 확인하세요.')
+            bound=next((b for b in quote['bounds'] if (b['rank'],b['attempt'])==(item['rank'],item['attempt'])),None)
+            if not bound: raise PublishingError('승인된 이미지 범위를 벗어났습니다.')
+            state['reservations'].append({'requestKey':key,'reservedUsd':bound['maximumUsd'],
+                'quoteHash':quote['hash'],'billingStatus':'unconfirmed'})
+        else:
+            state=super().reserve(row,item)
         state['reservations'][-1].update(basis='app_budget_estimate',pricingVersion=rates.VERSION)
         return state
 
@@ -100,7 +124,7 @@ class FeedBudget(FeedCosts):
         amount=rates.usage_cost(usage)
         if amount is not None and item.get('creative_plan',{}).get('reference'):
             amount=str((Decimal(8)*usage['input_tokens']+Decimal(30)*usage['output_tokens'])/Decimal(1000000))
-        entry.update(generationId=generated.id,billingStatus='usage_unconfirmed',billingVerified=False)
+        entry.update(generationId=generated.id,generationStatus=generated.status,billingStatus='usage_unconfirmed',billingVerified=False)
         if amount is not None and generated.status=='success':
             entry.update(usage=deepcopy(usage),observedUsd=amount,billingStatus='usage_calculated',
                          overReserve=Decimal(amount)>money(entry['reservedUsd']))
@@ -115,6 +139,7 @@ class FeedBudget(FeedCosts):
                  estimatedUsd=str(sum((Decimal(b['estimate']['estimatedUsd']) for b in unreserved(row,state,q)),Decimal(0))) if q else None,
                  usageCalculatedUsd=str(sum((Decimal(r.get('observedUsd','0')) for r in state.get('reservations',[])),Decimal(0))),
                  usageUnknown=any(r.get('billingStatus') in {'unconfirmed','usage_unconfirmed'} for r in state.get('reservations',[])))
+        v['approvalSource']=state.get('approval',{}).get('source')
         v['settingsLimitUsd']=self.standing_limit()
         v['approved']=v['approved'] and not reason
         if reason:v['message']=reason

@@ -7,6 +7,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import func, select
+from sqlalchemy.orm import load_only
 
 from newsflow.db.models import (
     ContentDraft,
@@ -88,13 +89,16 @@ def workspace_view(request: Request, *, include_library_hidden=False, project_id
     import os
 
     state = request.app.state
+    from newsflow.creation.image_content import content_drafts
     projects = []
     now = datetime.now(UTC)
     with state.sessions() as session:
-        removed = {x.key for x in session.scalars(select(WorkspaceRemoval))}
+        removed = set(session.scalars(select(WorkspaceRemoval.key)))
         renders = list(
             session.execute(
                 select(RenderJob, VideoProject, ContentDraft)
+                .options(load_only(VideoProject.id, VideoProject.title),
+                         load_only(ContentDraft.id, ContentDraft.sources, ContentDraft.review_status))
                 .join(VideoProject, RenderJob.project_id == VideoProject.id)
                 .join(ContentDraft, VideoProject.draft_id == ContentDraft.id)
                 .order_by(RenderJob.id.desc())
@@ -102,8 +106,9 @@ def workspace_view(request: Request, *, include_library_hidden=False, project_id
         )
         images = list(
             session.scalars(
-                select(IntelligenceRun)
-                .where(IntelligenceRun.kind == "image_draft")
+                content_drafts(select(IntelligenceRun)
+                .options(load_only(IntelligenceRun.id, IntelligenceRun.status, IntelligenceRun.result, IntelligenceRun.created_at))
+                .where(IntelligenceRun.kind == "image_draft"),state.config.data_dir)
                 .order_by(IntelligenceRun.id.desc())
             )
         )
@@ -126,7 +131,7 @@ def workspace_view(request: Request, *, include_library_hidden=False, project_id
                 _project(
                     f"news:{job.id}",
                     project.title,
-                    "trend" if (draft.sources or {}).get("origin") == "original_trend_story" else "news",
+                    "trend" if (draft.sources or {}).get('origin') == 'original_trend_story' else "news",
                     status,
                     job.finished_at or job.created_at,
                     f"/video?job_id={job.id}",
@@ -140,6 +145,8 @@ def workspace_view(request: Request, *, include_library_hidden=False, project_id
             session.scalars(
                 select(IntelligenceRun)
                 .where(IntelligenceRun.kind == "feed_image")
+                .options(load_only(IntelligenceRun.id, IntelligenceRun.options, IntelligenceRun.status,
+                                   IntelligenceRun.created_at, IntelligenceRun.finished_at))
                 .order_by(IntelligenceRun.id.desc())
             )
         )
@@ -147,6 +154,7 @@ def workspace_view(request: Request, *, include_library_hidden=False, project_id
         for output in outputs:
             if output.options.get("style") == "studio" and type(output.options.get("draft_id")) is int:
                 latest_outputs.setdefault(output.options["draft_id"], output)
+        image_titles = {row.id: str((row.result or {}).get('prompt', '')).partition('\n')[0] for row in images}
         for image in images:
             output = latest_outputs.get(image.id)
             status = output.status if output else image.status
@@ -213,9 +221,11 @@ def workspace_view(request: Request, *, include_library_hidden=False, project_id
                     .limit(5)
                 )
             ]
+            from newsflow.studio.read_models import available_drafts
+            publish_count = session.scalar(select(func.count()).select_from(available_drafts().subquery())) or 0
             from newsflow.studio.activity import active_productions
             workflows = active_productions(session)
-            publish_count = session.scalar(select(func.count(PublishDraft.id))) or 0
+            published_total = len(published)
     if include_feed_images and getattr(state, 'top_three_feeds', None) is not None:
         from newsflow.studio.feed_library import images as feed_images
         for image in feed_images(state.top_three_feeds):
@@ -223,7 +233,6 @@ def workspace_view(request: Request, *, include_library_hidden=False, project_id
                 image['updatedAt'], image['href'], thumb=image['thumbnailUrl'], media=image['mediaUrl'])
             entry['sourceLabel'] = image['sourceLabel']
             projects.append(entry)
-    image_titles = {int(p["id"].split(":")[1]): p["title"] for p in projects if p["id"].startswith("image:")}
     for job in state.character.listing():
         source_id = job.get('image_draft_id')
         if source_id is not None:
@@ -268,6 +277,8 @@ def workspace_view(request: Request, *, include_library_hidden=False, project_id
                     url = f"/character/{job['id']}/file"
             except (OSError, KeyError, ValueError):
                 status = "missing"
+        if not include_library_hidden and url is None:
+            continue  # Drafts/clips stay in character work history, not finished content.
         projects.append(
             _project(
                 "character:" + job["id"],
@@ -328,6 +339,9 @@ def workspace_view(request: Request, *, include_library_hidden=False, project_id
         )
         daily[key] += 1
     daily["total"] = len(today)
+    daily["items"] = [{"id": p["id"], "title": p["title"], "kind": p["kind"],
+                       "technicalStatus": p["technicalStatus"], "updatedAt": p["updatedAt"]}
+                      for p in today]
     providers = [
         ("openai", "OpenAI", getattr(state, "ai_keys", None)),
         ("claude", "Claude", getattr(state, "api_keys", {}).get("claude_api")),
@@ -368,6 +382,7 @@ def workspace_view(request: Request, *, include_library_hidden=False, project_id
             "running": running,
             "ready": completed,
             "publishDrafts": publish_count,
+            "published": published_total,
             "total": len(projects),
         },
         "today": daily,

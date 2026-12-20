@@ -16,6 +16,7 @@ from .character_authoring import _Store, _unlinked
 PATH = '/news/curation/analyze'
 SELECTED_PATH = '/ai/analyze'
 SCRIPT_PATH = '/news/curation/generate'
+REVIEW_PATH = re.compile(r'/news/curation/[1-9][0-9]*/review\Z')
 _ACTIVE = ContextVar('news_collection_analysis_request', default=None)
 
 class _Service(IntelligenceService):
@@ -74,6 +75,21 @@ class NewsAnalysisAccess:
                 token = _ACTIVE.set((owner, selected, "script_verify" if repair[2] else "local_review"))
                 try:
                     return await authenticated(scope, receive, send)
+                finally:
+                    _ACTIVE.reset(token)
+            if scope.get('type')=='http' and scope.get('method')=='POST' and REVIEW_PATH.fullmatch(scope.get('path','')):
+                # Authenticated local review may check stored secrets, but has no
+                # analysis, generation, or provider-dispatch authority.
+                from newsflow.db.models import IntelligenceRun
+                identifier = int(scope['path'].split('/')[3])
+                with owner.app.state.sessions() as session:
+                    run = session.get(IntelligenceRun, identifier)
+                    selected = run.provider if run and run.kind == 'analysis' else None
+                if selected not in owner.keys:
+                    return await normal(scope,receive,send)
+                token = _ACTIVE.set((owner, selected, 'local_review'))
+                try:
+                    return await authenticated(scope,receive,send)
                 finally:
                     _ACTIVE.reset(token)
             if scope.get('type')!='http' or scope.get('method')!='POST' or scope.get('path') not in {PATH, SELECTED_PATH, SCRIPT_PATH}:

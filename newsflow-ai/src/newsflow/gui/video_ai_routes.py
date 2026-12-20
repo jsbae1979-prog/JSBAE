@@ -7,7 +7,7 @@ service's fixed Korean sentence as ``detail`` so the page can show why (never pr
 from __future__ import annotations
 
 from fastapi import APIRouter, Form, HTTPException, Request
-from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, JSONResponse
 from sqlalchemy import select
 from starlette.concurrency import run_in_threadpool
 
@@ -79,7 +79,7 @@ def plans(request: Request, draft_id: int | None = None) -> HTMLResponse:
 @router.post("/video/ai/plans")
 def create_plan(request: Request, draft_id: int = Form(ge=1), duration: int = Form(),
                 mode: str = Form("mixed"), model_path: str = Form("", max_length=160),
-                external_tts_consent: bool = Form(False)) -> RedirectResponse:
+                external_tts_consent: bool = Form(False), automatic_result: bool = Form(False)) -> RedirectResponse:
     with request.app.state.sessions() as session:
         choice = context_for_draft(session, session.get(ContentDraft, draft_id)) or {}
     if (choice.get("production_options_version") == 1 and choice.get("initial_video") == "higgsfield"
@@ -90,6 +90,8 @@ def create_plan(request: Request, draft_id: int = Form(ge=1), duration: int = Fo
                                                 external_tts_consent=external_tts_consent)
     except AIVideoError as exc:
         raise _fail(exc) from None
+    if automatic_result:
+        return JSONResponse({"plan_id": plan_id})
     return go(f"/video/ai/plans/{plan_id}")
 
 
@@ -144,8 +146,8 @@ def plan_page(request: Request, plan_id: int, saved: str = "") -> HTMLResponse:
     context = _plan_context(request, plan_id)
     service = context.pop("service")
     return page(
-        request, "video_ai_plan.html", active="video", **context, estimate=service.estimate(plan_id),
-        ready=service.readiness(reported=context["accounting_reported"]), provider_off=service.provider() is None,
+        request, "video_ai_plan.html", active="video", **context, estimate=service.estimate(plan_id, cost_confirmation_only=True),
+        ready=service.readiness(reported=context["accounting_reported"], cost_confirmed_flow=True), provider_off=service.provider() is None,
         models=[m for m in service.models() if model_ready(m)] if context["accounting_reported"]
         else [m for m in service.models() if m.usable], assets=request.app.state.video.assets_list(),
         source_labels=SOURCE_LABELS, status_labels=STATUS_LABELS, plan_labels=PLAN_LABELS, style_guard=STYLE_GUARD,
@@ -170,9 +172,37 @@ def plan_status(request: Request, plan_id: int) -> dict:
         }
 
 
+@router.get("/api/video/ai/plans/{plan_id}/estimate")
+def plan_estimate(request: Request, plan_id: int) -> dict:
+    try:
+        estimate = _service(request).estimate(plan_id, cost_confirmation_only=True)
+        with request.app.state.sessions() as session:
+            plan = session.get(AIVideoPlan, plan_id)
+            if plan is None:
+                raise HTTPException(404, "AI 영상 계획이 없습니다.")
+            return {"revision": plan.revision, "estimate": estimate}
+    except AIVideoError as exc:
+        raise _fail(exc) from None
+
+
 @router.post("/video/ai/plans/{plan_id}/scenes")
 async def save_scenes(request: Request, plan_id: int, revision: int = Form(ge=1), asset_permission: bool = Form(False)) -> RedirectResponse:
     form = await request.form()
+    if form.get('poll_existing') == 'true':
+        try:
+            await run_in_threadpool(_service(request).poll_existing_plan, plan_id, revision)
+        except AIVideoError as exc:
+            raise _fail(exc) from None
+        return go(f'/video/ai/plans/{plan_id}?saved=status')
+    if 'fork_position' in form:
+        value = str(form.get('fork_position', ''))
+        if value not in {str(i) for i in range(8)}:
+            raise HTTPException(422, '다시 만들 장면을 확인하세요.')
+        try:
+            new_id = await run_in_threadpool(_service(request).fork_scene, plan_id, revision, int(value))
+        except AIVideoError as exc:
+            raise _fail(exc) from None
+        return go(f'/video/ai/plans/{new_id}?saved=scene-copy')
     edits = []
     for index in range(8):
         if f"source_{index}" not in form:
@@ -194,10 +224,13 @@ async def save_scenes(request: Request, plan_id: int, revision: int = Form(ge=1)
 @router.post("/video/ai/plans/{plan_id}/confirm")
 def confirm(
     request: Request, plan_id: int, revision: int = Form(ge=1), shown_total: str = Form("", max_length=40),
-    confirmed: bool = Form(False),
+    confirmed: bool = Form(False), automatic_preview: bool = Form(False),
 ) -> RedirectResponse:
     try:
-        _service(request).confirm_generation(plan_id, revision, shown_total, confirmed)
+        if automatic_preview:
+            _service(request).confirm_automatic_preview(plan_id, revision, shown_total, confirmed, cost_confirmation_only=True)
+        else:
+            _service(request).confirm_generation(plan_id, revision, shown_total, confirmed, cost_confirmation_only=True)
     except AIVideoError as exc:
         raise _fail(exc) from None
     return go(f"/video/ai/plans/{plan_id}?saved=confirmed")
@@ -222,8 +255,13 @@ def resolve(request: Request, plan_id: int, position: int, revision: int = Form(
 
 
 @router.post("/video/ai/plans/{plan_id}/rebase")
-def rebase(request: Request, plan_id: int, revision: int = Form(ge=1)) -> RedirectResponse:
+def rebase(request: Request, plan_id: int, revision: int = Form(ge=1),
+           fork_saved_script: bool = Form(False)) -> RedirectResponse:
     try:
+        if fork_saved_script:
+            new_id = _service(request).fork_edited_script(plan_id, revision)
+            with request.app.state.sessions() as session:
+                return JSONResponse({'plan_id': new_id, 'revision': session.get(AIVideoPlan, new_id).revision})
         _service(request).rebase(plan_id, revision)
     except AIVideoError as exc:
         raise _fail(exc) from None
@@ -251,9 +289,11 @@ async def review(request: Request, plan_id: int, revision: int = Form(ge=1), sta
 
 
 @router.post("/video/ai/plans/{plan_id}/approve")
-def approve(request: Request, plan_id: int, revision: int = Form(ge=1), approved: bool = Form(False)) -> RedirectResponse:
+def approve(request: Request, plan_id: int, revision: int = Form(ge=1), approved: bool = Form(False),
+            automatic_preview: bool = Form(False)) -> RedirectResponse:
     try:
-        job_id = _service(request).approve_compose(plan_id, revision, approved)
+        job_id = (_service(request).compose_automatic_preview(plan_id, revision, approved) if automatic_preview
+                  else _service(request).approve_compose(plan_id, revision, approved))
     except AIVideoError as exc:
         raise _fail(exc) from None
     return go(f"/video?job_id={job_id}")

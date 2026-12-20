@@ -388,6 +388,7 @@ def check_budget(session: Session, settings: VideoAISettings, plan_id: int, batc
 
 def readiness(
     sessions: sessionmaker[Session], key_store, *, provider_override: str | None = None, submitting: bool = False, reported: bool = False,
+    cost_confirmed_flow: bool = False,
 ) -> dict:
     """Why paid AI video generation can or cannot run now; safe to show in the GUI.
 
@@ -408,7 +409,7 @@ def readiness(
         reasons.append("AI 영상 공급사가 '사용 안 함'입니다. 기본 FFmpeg 제작만 사용합니다.")
     if not settings.approved:
         reasons.append("AI 영상 유료 생성 승인이 저장되지 않았습니다.")
-    if settings.job_limit <= 0:
+    if settings.job_limit <= 0 and not cost_confirmed_flow:
         reasons.append("1회 실행 한도가 없습니다.")
     if provider_override is None and not key["configured"]:
         reasons.append("AI 영상 API 키가 없습니다.")

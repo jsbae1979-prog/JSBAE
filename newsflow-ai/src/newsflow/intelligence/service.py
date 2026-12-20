@@ -84,6 +84,27 @@ class IntelligenceError(Exception):
         self.retryable = retryable
 
 
+def scoped_curation_script_evidence(evidence):
+    """Keep selected analysis as unverified context, not other news or source evidence."""
+    result = dict(evidence)
+    analysis = result.get('analysis_result')
+    if isinstance(analysis, dict):
+        selected = {a.get('id') for a in result.get('articles', [])}
+        result['analysis_result'] = {
+            field: [row for row in analysis.get(field, [])
+                    if isinstance(row, dict) and selected.intersection(row.get('article_ids', []))]
+            for field in ('ranking', 'comparisons') if isinstance(analysis.get(field), list)
+        }
+    if result.get('articles') and all(not str(a.get('summary') or '').strip() for a in result['articles']):
+        result['sparse_source_instruction'] = (
+            '선택한 기사에 본문 요약이 없으므로 제목으로 확인할 수 있는 주제만 사용하세요. '
+            '분석 결과는 미검증 참고 정보입니다. 제안·추진·보류와 실제 시행·지출을 혼동하지 마세요. '
+            '정책의 시행 여부, 대상, 효과와 금액의 세부 내용은 단정하지 마세요. '
+            '대본 제목·분석·내레이션·자막 어디에도 숫자, 날짜, 직접 인용을 쓰지 마세요. '
+            '자료 부족을 간결히 밝히고 확인할 쟁점을 설명하세요.')
+    return result
+
+
 class IntelligenceService:
     def __init__(self, sessions, provider: Provider | None = None, key_store=None, speech: dict | None = None,
                  *, api_key_stores: dict | None = None, api_providers: dict | None = None, api_budget=None,
@@ -605,6 +626,7 @@ class IntelligenceService:
         provider = self._provider(mode)
         reservation = None
         dispatched = False
+        review_candidate = None
         try:
             if on_run:
                 on_run(run_id)
@@ -618,7 +640,10 @@ class IntelligenceService:
                 if curate:
                     from .curation_repair import validate_received_ranking
 
+                    review_candidate = deepcopy(output)
                     result = validate_received_ranking(output, payload)
+                    # Curation derives the recommendation from the validated ranking.
+                    # Check editorial claims only after its source is bound.
                     if mode in {'openai', 'claude_api'}:
                         validate_explainer_analysis(result, payload)
                 else:
@@ -661,6 +686,8 @@ class IntelligenceService:
             if not_sent:
                 dispatched = False
             message, code, retryable = self._failure(exc, "AI 분석에 실패했습니다. API 설정 또는 응답 형식을 확인하세요.")
+            if not_sent:
+                message = "분석 요청을 전송하기 전에 중단했습니다. 요청 크기와 API 설정을 확인하세요."
             wire_candidate = None
             if (curate and isinstance(exc, AnalysisResponseError)
                     and (exc.diagnostics().get('failure_reason') == 'curation_group' or
@@ -712,6 +739,9 @@ class IntelligenceService:
                 run.status, run.message, run.finished_at = "failed", message, utcnow()
                 if isinstance(exc, AnalysisResponseError):
                     run.result = {"analysis_failure": exc.diagnostics()}
+                    if (curate and review_candidate is not None
+                            and exc.diagnostics().get('failure_reason') == 'curation_numbers'):
+                        run.result['review_candidate'] = review_candidate
                     if wire_candidate is not None:
                         run.result['wire_candidate'] = wire_candidate
                     if exc.stop_reason == 'max_tokens':
@@ -725,7 +755,7 @@ class IntelligenceService:
             self._usage(provider, run_id, mode, options, "analysis", "failed")
             if (not_sent or getattr(exc, 'curation_http_rejection', None) in (401, 403, 429)) and reservation:
                 budget, record = reservation
-                budget.finish(record.id, status="failed", usage={"prompt_tokens":0,"completion_tokens":0,"search_calls":0})
+                budget.finish(record.id, status="failed", usage={"prompt_tokens": 0, "completion_tokens": 0, "search_calls": 0})
             else:
                 self._finish_api(reservation, provider, "unknown" if code in {"ai_timeout", "ai_unavailable", "ai_cancelled"} else "failed")
             raise IntelligenceError(message, code, retryable) from None
@@ -894,6 +924,8 @@ class IntelligenceService:
                     "instruction": "같은 주제의 제공 자료를 한 편으로 종합하되 서로 다른 수치·날짜·주장을 합치거나 다수결로 확정하지 마세요. "
                                    "출처별 차이와 미확인 사항을 구분하고 같은 보도의 재전재를 독립 확인으로 취급하지 마세요.",
                 }}
+            if evidence.get('curation_contract') and article_ids is not None:
+                evidence = scoped_curation_script_evidence(evidence)
             if evidence.get("curation_contract") and article_ids and mode in ("openai", "claude_api"):
                 from .news_running_time import coverage
                 outline = coverage({"article_ids": article_ids}, evidence["articles"])
@@ -932,6 +964,7 @@ class IntelligenceService:
             run_id = run.id
         provider = self._provider(mode)
         reservation = None
+        grounding_diagnostic = None
         try:
             if on_run:
                 on_run(run_id)
@@ -958,7 +991,10 @@ class IntelligenceService:
                 if mode in {'openai', 'claude_api'} and (selected_version == 'v2' or isinstance(output.get('analysis'), dict)):
                     try:
                         validate_api_news_script(output, evidence)
-                    except ValueError:
+                    except ValueError as exc:
+                        reason = str(exc)
+                        grounding_diagnostic = ('number' if reason == '자료에 없는 수치·날짜는 추가할 수 없습니다.' else
+                                                'quote' if reason == '자료에 없는 직접 발언은 추가할 수 없습니다.' else 'source')
                         raise IntelligenceError('해석형 대본의 수치·날짜·인용 근거를 확인하세요.', 'news_usage_blocked', False) from None
                 self.check_news_usage(script, evidence)
                 from .curation import validate_script as validate_curated_script
@@ -1013,7 +1049,11 @@ class IntelligenceService:
             return draft_id
         except Exception as exc:  # noqa: BLE001 - persist safe failure at adapter boundary
             # Never store provider exception text, response body or credential-bearing data.
+            from .api_providers import APIRequestNotDispatched
+            not_sent = isinstance(exc, APIRequestNotDispatched)
             message, code, retryable = self._failure(exc, "대본 생성에 실패했습니다. API 설정 또는 응답 형식을 확인하세요.")
+            if not_sent:
+                message = "대본 요청을 전송하기 전에 중단했습니다. 요청 크기와 API 설정을 확인하세요."
             with self.sessions.begin() as session:
                 run = session.get(IntelligenceRun, run_id)
                 run.status, run.message, run.finished_at = "failed", message, utcnow()
@@ -1023,8 +1063,16 @@ class IntelligenceService:
                         run.result = {**run.result, 'output_limit': {'stop_reason': 'max_tokens'}}
                 elif isinstance(exc, ProviderOutputLimitError):
                     run.result = {'output_limit': {'finish_reason': 'length'}}
+                if grounding_diagnostic:
+                    run.result = {**run.result, 'grounding_failure': {'category': grounding_diagnostic}}
+                if not_sent:
+                    run.result = {**run.result, 'dispatch_state': 'not_sent'}
             self._usage(provider, run_id, mode, options, "script", "failed")
-            self._finish_api(reservation, provider, "unknown" if code in {"ai_timeout", "ai_unavailable", "ai_cancelled"} else "failed")
+            if not_sent and reservation:
+                budget, record = reservation
+                budget.finish(record.id, status='failed', usage={'prompt_tokens':0,'completion_tokens':0,'search_calls':0})
+            else:
+                self._finish_api(reservation, provider, "unknown" if code in {"ai_timeout", "ai_unavailable", "ai_cancelled"} else "failed")
             raise IntelligenceError(message, code, retryable) from None
 
     @staticmethod

@@ -11,7 +11,7 @@ from .model_contracts import check_model_contract
 from .policy import OPENING_HEADLINE, check_prompt
 
 DEFAULT_MODEL = "pixverse/v6/text-to-video"
-COMMON_STYLE = "Consistent navy and blue editorial illustration, soft lighting, restrained motion, no text or logos."
+COMMON_STYLE = "News B-roll: natural live-action style for concrete scenes or restrained graphics for abstract ideas. Stable objects and subtle motion; no text, logos, identifiable faces or transformations."
 
 
 def read_contract(session, plan_id):
@@ -48,6 +48,8 @@ def draft_choices(sessions, draft, *, external_consent=False):
     if voice == "elevenlabs":
         from ..news_narrator import for_news_draft
         options["elevenlabs"] = for_news_draft(elevenlabs_settings(sessions), draft.sources)
+        if ctx.get("trend_voice_id"):
+            options["elevenlabs"]["voice_id"] = ctx["trend_voice_id"]
     return freeze_options(options, voice)
 
 
@@ -61,12 +63,46 @@ def opening_headline_prompt(topic, detail, visual):
     return make_brief(topic, detail, visual)
 
 
-def scene_prompt(title, caption, index):
+def scene_prompt(title, caption, index, *, material="", narration=""):
+    """Build an editable scene brief from the script without a provider call."""
+    from .policy import PromptPolicyError
+
+    def safe(value, limit):
+        text = " ".join(str(value or "").split())[:limit]
+        if not text:
+            return ""
+        try:
+            return check_prompt(text)
+        except PromptPolicyError:
+            return ""
+
+    visual, detail = safe(material, 150), safe(caption, 60)
+    spoken, topic = safe(narration, 130), safe(title, 90)
+    if any(term in visual.casefold() for term in ('스마트폰', '휴대폰', 'phone', '앱 화면', 'screen', '모니터', 'monitor')):
+        # Keep the subject when a screen-based idea cannot be used: a generic
+        # blank composition can otherwise lose the article entirely.
+        context = ' '.join((topic, detail, spoken)).casefold()
+        if any(term in context for term in ('축구', '월드컵', 'football', 'soccer')):
+            visual = 'A football on grass with a generic stadium in the background, no visible screens'
+        else:
+            visual = ''
     if index == 0:
-        return opening_headline_prompt(title, caption, "")
-    # News text is data; reject prohibited reconstruction requests rather than "repairing" them.
-    subject = " ".join((title + " / " + caption).split())[:360]
-    return check_prompt(f"{COMMON_STYLE} Topic reference: {subject}. Scene {index + 1}: symbolic visual explanation.")
+        return opening_headline_prompt(topic, detail or spoken, visual)
+    framing = ("A wide establishing view", "A focused medium view", "A close detail view",
+               "A steady wider view", "A calm closing view")[index % 5]
+    parts = [COMMON_STYLE, "One continuous shot, with one simple natural movement."]
+    if not visual:
+        parts.append(framing + ".")
+    if visual:
+        parts.append(f"Scene visual idea: {visual}.")
+    if detail:
+        parts.append(f"Scene context: {detail}.")
+    if spoken and not visual:
+        parts.append(f"Narration context: {spoken}.")
+    if topic and not visual:
+        parts.append(f"Topic: {topic}.")
+    parts.append("Use a generic illustrative setting; do not invent specific facts or depict an actual event.")
+    return check_prompt(" ".join(parts)[:600])
 
 
 def completed_render(session, draft_id, choices, duration):

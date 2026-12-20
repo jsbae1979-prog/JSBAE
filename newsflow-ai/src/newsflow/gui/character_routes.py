@@ -27,12 +27,16 @@ def choices(request, reference_asset=''):
 router=APIRouter()
 from .character_automation_routes import router as automation_router
 router.include_router(automation_router)
+from .character_precision_routes import router as precision_router
+router.include_router(precision_router)
 
 
 @router.get('/api/studio/video-models')
-def video_models():
+def video_models(request: Request):
     from newsflow.character.kling import catalog
-    return catalog()
+    from newsflow.video.ai.settings import read_settings
+    settings = read_settings(request.app.state.sessions)
+    return {**catalog(), 'imageVideoLimitUsd': str(settings.job_limit) if settings.currency == 'USD' else ''}
 
 
 @router.post('/api/studio/characters/library')
@@ -52,15 +56,22 @@ def save_character_reference(request: Request, reference: Annotated[UploadFile, 
 
 
 @router.get('/api/studio/characters/{job_id}/story-review')
-def story_review(request: Request, job_id: str):
+def story_review(request: Request, job_id: str, cost_confirmation: bool=False):
     from newsflow.character.story_review import preview
+    from .character_automation_routes import authoring
+    return preview(request.app.state.character, authoring(request), job_id, cost_confirmation=cost_confirmation)
+
+@router.get('/api/studio/characters/{job_id}/story-cost')
+def story_cost(request: Request, job_id: str):
+    from newsflow.character.story_cost import preview
     from .character_automation_routes import authoring
     return preview(request.app.state.character, authoring(request), job_id)
 
 
 @router.post('/api/studio/characters/auto-story')
 def auto_story(request: Request, job_id: str=Form(...), consent: bool=Form(False),
-               review_token: str=Form('', max_length=64), review_consent: bool=Form(False)):
+               review_token: str=Form('', max_length=64), review_consent: bool=Form(False),
+               cost_token: str=Form('', max_length=64), cost_consent: bool=Form(False)):
     service=request.app.state.character
     attempted_write=False
     prior_sequence=None
@@ -77,7 +88,8 @@ def auto_story(request: Request, job_id: str=Form(...), consent: bool=Form(False
             prior_sequence=job.get('script_request_sequence')
             prior_failure=job.get('script_failure')
             attempted_write=True
-            service.write(job_id,consent=True,review_token=review_token,review_consent=review_consent)
+            service.write(job_id,consent=True,review_token=review_token,review_consent=review_consent,
+                          cost_token=cost_token,cost_consent=cost_consent)
         elif job['state']!='script_review':
             raise CharacterError('blocked')
         completed = service.read(job_id)
@@ -200,9 +212,6 @@ def character_visibility(request: Request, job_id: str, scope: str=Form(...), hi
 
 @router.get('/character',response_class=HTMLResponse)
 def studio(request: Request, job_id: str = '', reference_asset: str = ''):
-    from newsflow.studio.resources import studio_dist_root
-    if not job_id and not reference_asset and (studio_dist_root() / 'index.html').is_file():
-        return go('/studio/characters')
     service=request.app.state.character
     try:
         job=service.read(job_id) if job_id else None
@@ -262,6 +271,16 @@ def create(request: Request, reference: Annotated[UploadFile | None, File()] = N
     return JSONResponse({'error':'참조 이미지와 스토리 주제를 선택하세요.'}, status_code=422)
 
 
+@router.post('/character/{job_id}/review-clip')
+def review_clip(request: Request, job_id: str, position: int=Form(...), clip_sha256: str=Form(...), consent: bool=Form(False)):
+    from newsflow.character.precision_causal import review_clip as record
+    try:
+        record(request.app.state.character,job_id,position,clip_sha256,consent)
+        return {'reviewed':position}
+    except (ValueError,OSError,*SAFE_ERRORS):
+        raise HTTPException(409,'현재 장면을 다시 확인하세요. 영상은 재요청하지 않았습니다.') from None
+
+
 @router.post('/character/{job_id}/{action}')
 def act(request: Request,job_id: str,action: str,consent: bool=Form(False),reviewed: bool=Form(False),
         quote_hash: str=Form('')):
@@ -275,7 +294,7 @@ def act(request: Request,job_id: str,action: str,consent: bool=Form(False),revie
         elif action=='prepare':
             service.prepare(job_id,consent=consent,script_reviewed=reviewed)
         elif action=='submit':
-            service.submit(job_id,consent=consent,quote_hash=quote_hash)
+            service.submit(job_id,consent=consent,quote_hash=quote_hash,cost_confirmation_only=True)
         elif action=='check':
             service.check(job_id,consent=consent)
         elif action=='diagnose':
@@ -288,6 +307,8 @@ def act(request: Request,job_id: str,action: str,consent: bool=Form(False),revie
             service.render(job_id,reviewed=reviewed)
         else:
             raise HTTPException(404)
+        if request.headers.get('accept') == 'application/json':
+            return JSONResponse({'id': job_id, 'state': service.read(job_id)['state']})
         return go('/character?job_id='+job_id)
     except (ValueError,OSError,*SAFE_ERRORS) as exc:
         try:
@@ -295,6 +316,8 @@ def act(request: Request,job_id: str,action: str,consent: bool=Form(False),revie
         except CharacterError:
             raise HTTPException(404,'작업을 확인하세요.') from None
         message=str(exc) if isinstance(exc,CharacterError) else '작업을 중단했습니다. 저장된 기록을 확인하세요.'
+        if request.headers.get('accept') == 'application/json':
+            return JSONResponse({'error': message}, status_code=409)
         from newsflow.character.story_response import public_failure
         diagnosed=public_failure(job.get('script_failure'),job.get('response_received'))
         if diagnosed:message=diagnosed['message']

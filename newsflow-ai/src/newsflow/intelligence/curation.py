@@ -357,6 +357,39 @@ def _numeric_values(text: str) -> set[Decimal | str]:
     return values
 
 
+# Match complete integer headcounts. Do not turn amounts, decimal expressions,
+# approximations such as 6만여명, or fragments of larger numbers into evidence.
+_PEOPLE_COUNT = re.compile(
+    r"(?<![\d.,+−\-억조만천백십])"
+    r"(?:(?:(?P<large>[0-9]{1,4})억[ \t]*(?:(?P<middle>[0-9]{1,4})만[ \t]*)?"
+    r"|(?P<high>[0-9]{1,4})만[ \t]*)(?P<low>[0-9],[0-9]{3}|[0-9]{1,4})?"
+    r"|(?P<plain>[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+))[ \t]*명"
+)
+
+
+def _people_count(match: re.Match) -> int:
+    if match["plain"]:
+        return int(match["plain"].replace(",", ""))
+    return (int(match["large"] or 0) * 100_000_000
+            + int(match["high"] or match["middle"] or 0) * 10_000
+            + int((match["low"] or "0").replace(",", "")))
+
+
+def _claim_numbers(text: str, source_counts: set[int]) -> set[Decimal | str]:
+    unsupported = set()
+
+    def check(match):
+        count = _people_count(match)
+        if count in source_counts:
+            return " "
+        if match["middle"] or match["low"]:
+            unsupported.add(f"{count}명")
+        return match.group()
+
+    remaining = _PEOPLE_COUNT.sub(check, text.translate(_WIDTH_TRANSLATION))
+    return _numeric_values(remaining) | unsupported
+
+
 def _without_evaluation_numbers(reason: str, item: dict) -> str:
     """Ignore only explicitly labelled, matching evaluation metadata for this item.
 
@@ -439,6 +472,10 @@ def validate_ranking(result: dict, evidence: dict) -> dict:
         representative = representative_article(articles, item["article_ids"])
         source_text = " ".join(articles[i]["title"] + " " + articles[i]["summary"] for i in item["article_ids"])
         allowed_numbers = _numeric_values(source_text)
+        source_counts = {
+            _people_count(match) for i in item["article_ids"] for field in ("title", "summary")
+            for match in _PEOPLE_COUNT.finditer(articles[i][field].translate(_WIDTH_TRANSLATION))
+        }
         # Trend traffic is permitted in the rationale, never as an article fact in the summary.
         traffic = " ".join(m.get("traffic") or "" for i in item["article_ids"]
                            for m in articles[i]["search_interest"].get("matches", []))
@@ -446,16 +483,24 @@ def validate_ranking(result: dict, evidence: dict) -> dict:
         if global_policy:
             reason_numbers |= {Decimal(len(articles[i].get("search_provenance", {}).get("edition_appearances", [])))
                                for i in item["article_ids"]}
-        for field, text in item.get('feed_copy', {}).items():
-            unmatched = _numeric_values(text) - allowed_numbers
-            if unmatched:
-                raise _number_error(unmatched, 'feed_' + field, index, item, articles)
-            if not text.strip():
-                raise CurationValidationError('curation_schema')
-        unmatched = _numeric_values(item["summary"]) - allowed_numbers
+        unmatched = _claim_numbers(item["summary"], source_counts) - allowed_numbers
         if unmatched:
             raise _number_error(unmatched, "summary", index, item, articles)
-        unmatched = _numeric_values(_without_evaluation_numbers(item["reason"], item)) - reason_numbers
+        for field, text in item.get('feed_copy', {}).items():
+            unmatched = _claim_numbers(text, source_counts) - allowed_numbers
+            if unmatched:
+                # Discard the entire unsupported description, not just its number.
+                # Reuse the model's separately validated, complete summary only if it
+                # fits the description limit. Never repair headlines or summaries.
+                summary = item['summary']
+                if field != 'description' or not summary.strip() or len(summary) > 140:
+                    raise _number_error(unmatched, 'feed_' + field, index, item, articles)
+                item['feed_copy'][field] = summary
+                item['feed_copy_adjustment'] = {'description_source': 'validated_summary',
+                                                'reason': 'unsupported_numeric_claim'}
+            if not text.strip():
+                raise CurationValidationError('curation_schema')
+        unmatched = _claim_numbers(_without_evaluation_numbers(item["reason"], item), source_counts) - reason_numbers
         if unmatched:
             raise _number_error(unmatched, "reason", index, item, articles)
         values = item["components"]

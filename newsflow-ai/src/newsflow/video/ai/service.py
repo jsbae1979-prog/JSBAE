@@ -151,6 +151,10 @@ def _as_utc(value):
     return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
 
 
+def _cost_confirmation_key(plan_id, created_at):
+    return f"explicit_video_cost:{plan_id}:{_as_utc(created_at).strftime('%Y%m%d%H%M%S%f')}"
+
+
 DRAFT_CHANGED = "계획을 만든 뒤 대본이 바뀌었습니다. '바뀐 대본 반영'을 누르거나(장면 구성이 같을 때) 새 계획을 만드세요."
 DRAFT_CHANGED_CLOSED = "계획을 만든 뒤 대본이 바뀌었습니다. 최종 합성을 시작한 계획에는 반영할 수 없으니 새 계획을 만드세요."
 COMPOSE_CLOSED = "최종 합성을 시작한 계획입니다. 바꾸거나 더 생성하려면 새 계획을 만드세요."
@@ -166,6 +170,10 @@ class AIVideoError(Exception):
 
 def draft_is_real(session: Session, draft: ContentDraft) -> bool:
     """True when every source article came from a registered public feed, never the 체험 sample feed."""
+    run = session.get(IntelligenceRun, draft.run_id) if draft else None
+    if run and run.kind == 'trend_story':
+        from newsflow.trend.storage import verified_plan
+        return verified_plan(session, draft) is not None
     articles = (draft.sources or {}).get("articles") or []
     if not articles:
         return False
@@ -223,10 +231,10 @@ class AIVideoCoordinator:
             return self.injected.name
         return read_settings(self.sessions).provider
 
-    def readiness(self, *, submitting: bool = False, reported: bool = False) -> dict:
+    def readiness(self, *, submitting: bool = False, reported: bool = False, cost_confirmed_flow: bool = False) -> dict:
         override = self.injected.name if self.injected is not None else None
         result = readiness(self.sessions, self.keys, provider_override=override,
-                           submitting=submitting, reported=reported)
+                           submitting=submitting, reported=reported, cost_confirmed_flow=cost_confirmed_flow)
         result["provider_label"] = self.injected.label if self.injected is not None else (
             "Higgsfield" if result["provider"] == "higgsfield" else "사용 안 함")
         result["test_provider"] = self.injected is not None
@@ -263,7 +271,7 @@ class AIVideoCoordinator:
             if not allowed_duration(duration, frozen(draft.sources).enabled):
                 raise AIVideoError("15~35초는 숏폼 강조 대본을 선택하세요.")
             try:
-                times = self.video.timings(draft.content, duration)
+                times = self.video.timings(draft.content, duration, trend=(draft.sources or {}).get('origin') == 'original_trend_story')
             except (VideoError, ValueError):
                 raise AIVideoError("대본 장면을 영상 시간으로 나누지 못했습니다. 대본을 확인하세요.") from None
             owner = full_job(session, draft_id)
@@ -288,8 +296,10 @@ class AIVideoCoordinator:
             if mode == "full":
                 from newsflow.intelligence.service import IntelligenceError
                 try:
+                    from newsflow.trend.storage import verified_plan
+                    trend_plan = verified_plan(session, draft)
                     production = draft_choices(self.sessions, draft, external_consent=external_tts_consent)
-                    if production["script_review"] is False:
+                    if production["script_review"] is False and trend_plan is None:
                         if production.get("version") == 2:
                             check_draft(self.sessions, draft, production, self.root)
                         else:
@@ -307,13 +317,21 @@ class AIVideoCoordinator:
                     if any((end-start)/1000 > max(selected_model.durations) for start, end in times):
                         raise ValueError("scene duration")
                     lengths = [clip_seconds((end-start)/1000, selected_model.durations) for start, end in times]
-                    prompts = [scene_prompt(draft.content["title"], scene["caption"], index)
-                               for index, scene in enumerate(draft.content["scenes"])]
+                    if trend_plan is not None:
+                        if trend_plan['duration'] != duration or len(trend_plan['scenes']) != len(times):
+                            raise ValueError('trend plan')
+                        prompts = [check_prompt(scene['prompt']) for scene in trend_plan['scenes']]
+                    else:
+                        prompts = [scene_prompt(draft.content["title"], scene["caption"], index,
+                                                material=scene.get("material", ""), narration=scene.get("narration", ""))
+                                   for index, scene in enumerate(draft.content["scenes"])]
                 except (ValueError, AutopilotError, IntelligenceError):
                     raise AIVideoError("장면 길이·프롬프트·음성 동의를 확인하세요. 긴 장면은 대본에서 나눈 뒤 계획하세요.") from None
                 contract = {"version": 1, "mode": "full", "accounting": "reported_usage",
                             "production": production,
-                            "speech": production.get("speech") or speech_snapshot(self.sessions), "style": COMMON_STYLE,
+                            "speech": production.get("speech") or speech_snapshot(self.sessions),
+                            "style": trend_plan['visual_style'] if trend_plan is not None else COMMON_STYLE,
+                            "origin": 'original_trend_story' if trend_plan is not None else 'news',
                             "model": {"path": selected_model.path, "resolution": selected_model.resolution,
                                       "durations": list(selected_model.durations)}}
             plan = AIVideoPlan(
@@ -331,7 +349,8 @@ class AIVideoCoordinator:
                     plan_id=plan.id, position=index, start_ms=start, end_ms=end, narration=scene["narration"],
                     caption=scene["caption"], source="generated" if contract or owner or (index == 0 and frozen(draft.sources).enabled and frozen(draft.sources).hook) else "card",
                     prompt=prompts[index] if contract else (
-                        scene_prompt(draft.content["title"], scene["caption"], index) if owner or (index == 0 and (draft.sources or {}).get("origin") != "original_trend_story") else DEFAULT_PROMPT),
+                        scene_prompt(draft.content["title"], scene["caption"], index,
+                                            material=scene.get("material", ""), narration=scene.get("narration", "")) if owner or (index == 0 and (draft.sources or {}).get("origin") != "original_trend_story") else DEFAULT_PROMPT),
                     status="planned",
                     model_path=selected_model.path if contract else "",
                     clip_seconds=lengths[index] if contract else None, estimated_cost="0" if contract else None,
@@ -349,6 +368,104 @@ class AIVideoCoordinator:
                 session.add(AutopilotArtifact(job_id=owner.id, kind="ai_plan_id", reference=str(plan.id)))
                 plan.message = "모든 시각 장면을 AI 생성 클립으로 제작합니다. 모델·프롬프트 확인과 별도 유료 생성 승인이 필요합니다."
             return plan.id
+
+    def fork_edited_script(self, plan_id: int, revision: int) -> int:
+        """Copy intact clips into a new plan for a saved, retimed-identical script."""
+        from copy import deepcopy
+
+        with self.sessions.begin() as session:
+            self._locked(session)
+            original = self._plan(session, plan_id, revision)
+            contract = read_contract(session, plan_id)
+            if not contract or plan_policy(session, plan_id):
+                raise AIVideoError('이 영상은 기존 장면 재합성을 지원하지 않습니다.', 409)
+            draft = session.get(ContentDraft, original.draft_id)
+            if draft is None or draft.revision == original.draft_revision:
+                raise AIVideoError('수정해 저장한 대본을 확인하세요.', 409)
+            scenes = self._scenes(session, plan_id)
+            try:
+                times = self.video.timings(draft.content, original.duration, trend=(draft.sources or {}).get('origin') == 'original_trend_story')
+            except (VideoError, ValueError):
+                times = []
+            if not scenes or len(times) != len(scenes) or len(draft.content.get('scenes', [])) != len(scenes) or any(
+                (s.start_ms, s.end_ms) != tuple(t) for s, t in zip(scenes, times, strict=True)
+            ):
+                raise AIVideoError('장면 수 또는 길이가 바뀌어 기존 영상을 재사용할 수 없습니다.', 409)
+            for scene in scenes:
+                digest = (scene.clip_meta or {}).get('sha256')
+                if (scene.source != 'generated' or scene.status != 'ready' or not scene.clip_name
+                        or not digest or self._digest(scene.clip_name) != digest):
+                    raise AIVideoError('기존 장면 파일을 확인할 수 없습니다.', 409)
+            contract = deepcopy(contract)
+            contract.pop('auto_preview', None)
+            new = AIVideoPlan(draft_id=draft.id, draft_revision=draft.revision, duration=original.duration,
+                              provider=original.provider, currency=original.currency, status='review',
+                              message='기존 장면을 보존하고 저장된 대본으로 재합성 준비')
+            session.add(new)
+            session.flush()
+            write_contract(session, new.id, contract)
+            for old, content in zip(scenes, draft.content['scenes'], strict=True):
+                meta = deepcopy(old.clip_meta)
+                meta['reused_from_scene_id'] = old.id
+                session.add(AIVideoScene(plan_id=new.id, position=old.position, start_ms=old.start_ms,
+                    end_ms=old.end_ms, narration=content['narration'], caption=content['caption'],
+                    source=old.source, material=old.material, prompt=old.prompt, model_path=old.model_path,
+                    clip_seconds=old.clip_seconds, estimated_cost=old.estimated_cost, status='ready',
+                    clip_name=old.clip_name, clip_meta=meta, reviewed=False,
+                    message='기존 영상 장면을 재사용합니다.'))
+            return new.id
+
+    def fork_scene(self, plan_id: int, revision: int, position: int) -> int:
+        """Make a new, unsubmitted plan for one scene; leave every prior result intact."""
+        from copy import deepcopy
+
+        with self.sessions.begin() as session:
+            self._locked(session)
+            original = self._plan(session, plan_id, revision)
+            contract = read_contract(session, plan_id)
+            if contract:
+                contract.pop('auto_preview', None)
+            if not contract or plan_policy(session, plan_id):
+                raise AIVideoError('이 작업은 개별 장면 재생성을 지원하지 않습니다.', 409)
+            if self.provider_name() != original.provider:
+                raise AIVideoError('기존 영상의 공급사 설정을 확인하세요.', 409)
+            draft = session.get(ContentDraft, original.draft_id)
+            if not draft or draft.revision != original.draft_revision:
+                raise AIVideoError(DRAFT_CHANGED, 409)
+            scenes = self._scenes(session, plan_id)
+            if not scenes or position not in {s.position for s in scenes}:
+                raise AIVideoError('다시 만들 장면을 확인하세요.')
+            for scene in scenes:
+                meta = scene.clip_meta or {}
+                if (scene.source != 'generated' or scene.status != 'ready' or not scene.clip_name
+                        or not meta.get('sha256') or self._digest(scene.clip_name) != meta['sha256']):
+                    raise AIVideoError('모든 원본 장면의 생성과 파일 확인을 먼저 완료하세요.', 409)
+            target = next(s for s in scenes if s.position == position)
+            replacement_prompt = check_prompt(target.prompt[:480].rstrip() +
+                ' Create a fresh variation of this same scene with stable objects and natural motion.')
+            model = next((m for m in list_models(self.sessions) if m.path == target.model_path), None)
+            if not model_ready(model):
+                raise AIVideoError('저장된 영상 모델의 설정을 확인하세요.', 409)
+            new = AIVideoPlan(draft_id=original.draft_id, draft_revision=original.draft_revision,
+                              duration=original.duration, provider=original.provider, currency=original.currency,
+                              status='draft', message='선택 장면만 새 견적 준비 · 기존 장면 보존')
+            session.add(new)
+            session.flush()
+            write_contract(session, new.id, deepcopy(contract))
+            for old in scenes:
+                chosen = old.position == position
+                meta = deepcopy(old.clip_meta) if not chosen else None
+                if meta is not None:
+                    meta['reused_from_scene_id'] = old.id
+                session.add(AIVideoScene(
+                    plan_id=new.id, position=old.position, start_ms=old.start_ms, end_ms=old.end_ms,
+                    narration=old.narration, caption=old.caption, source=old.source, material=old.material,
+                    prompt=replacement_prompt if chosen else old.prompt, model_path=old.model_path,
+                    clip_seconds=old.clip_seconds, estimated_cost='0' if chosen else old.estimated_cost,
+                    status='planned' if chosen else 'ready', clip_name=None if chosen else old.clip_name,
+                    clip_meta=meta, reviewed=False if chosen else old.reviewed,
+                    message='새 견적을 확인하세요.' if chosen else '기존 장면을 재사용합니다.'))
+            return new.id
 
     def check_full_plan(self, session: Session, plan: AIVideoPlan, *, require_ready: bool = False) -> dict | None:
         try:
@@ -372,7 +489,7 @@ class AIVideoCoordinator:
             check_draft(self.sessions, draft, policy["options"], self.root)
         except IntelligenceError:
             raise AIVideoError("대본 자동 검사에서 확인할 내용이 있습니다. 검토·수정 전에는 생성·합성하지 않습니다.", 409) from None
-        times = self.video.timings(draft.content, plan.duration)
+        times = self.video.timings(draft.content, plan.duration, trend=(draft.sources or {}).get('origin') == 'original_trend_story')
         if len(scenes) != len(times) or not scenes:
             raise AIVideoError("AI 영상은 도입·본문·마무리의 모든 장면이 필요합니다.", 409)
         for index, (scene, timing, text) in enumerate(zip(scenes, times, draft.content["scenes"], strict=True)):
@@ -491,7 +608,7 @@ class AIVideoCoordinator:
             if draft.revision == plan.draft_revision:
                 raise AIVideoError("이미 최신 대본을 쓰고 있습니다.", 409)
             try:
-                times = self.video.timings(draft.content, plan.duration)
+                times = self.video.timings(draft.content, plan.duration, trend=(draft.sources or {}).get('origin') == 'original_trend_story')
             except (VideoError, ValueError):
                 times = []
             scenes = self._scenes(session, plan_id)
@@ -574,9 +691,9 @@ class AIVideoCoordinator:
         # batch: the user uses '결과 다시 받기' or changes the prompt to generate something else.
         return [s for s in scenes if s.source == "generated" and s.status in RETRYABLE_END and not self._refetchable(s)]
 
-    def estimate(self, plan_id: int) -> dict:
+    def estimate(self, plan_id: int, *, cost_confirmation_only: bool = False) -> dict:
         reported = self._reported(plan_id)
-        ready = self.readiness(reported=reported)
+        ready = self.readiness(reported=reported, cost_confirmed_flow=cost_confirmation_only)
         settings = ready["settings"]
         models = {m.path: m for m in list_models(self.sessions)}
         with self.sessions() as session:
@@ -637,7 +754,9 @@ class AIVideoCoordinator:
             for scene in pending:
                 if quotes[scene.id] is None:
                     problems.append(f"장면 {scene.position + 1}의 모델이 바뀌었거나 사용할 수 없습니다. 모델을 다시 고르세요.")
-            if pending and not problems:
+            if other_currency and CURRENCY_CHANGED not in problems:
+                problems.append(CURRENCY_CHANGED)
+            if pending and not problems and not cost_confirmation_only:
                 try:
                     check_budget(session, settings, plan_id, total)
                 except VideoSettingsError as exc:
@@ -652,11 +771,11 @@ class AIVideoCoordinator:
             "other_currency_spend": other_currency, "compose_closed": closed,
         }
 
-    def confirm_generation(self, plan_id: int, revision: int, shown_total: str, confirmed: bool) -> int:
+    def confirm_generation(self, plan_id: int, revision: int, shown_total: str, confirmed: bool, *, cost_confirmation_only: bool = False) -> int:
         """Reserve the shown estimate and queue the generated scenes; the worker submits them."""
         if not confirmed:
             raise AIVideoError("예상 비용과 유료 생성을 확인한다는 항목에 체크하세요.")
-        current = self.estimate(plan_id)
+        current = self.estimate(plan_id, cost_confirmation_only=cost_confirmation_only)
         reported = self._reported(plan_id)
         if not current["can_submit"]:
             raise AIVideoError(" ".join(current["problems"]))
@@ -700,10 +819,18 @@ class AIVideoCoordinator:
                 if self._has_secret(scene.prompt, secrets):
                     raise AIVideoError("프롬프트에 비밀정보가 포함되어 보낼 수 없습니다.")
             try:
-                check_budget(session, settings, plan_id, batch)
+                if cost_confirmation_only:
+                    if plan_currency_mismatch(session, plan_id, settings.currency): raise VideoSettingsError(CURRENCY_CHANGED)
+                    if not batch.is_finite() or batch <= 0: raise VideoSettingsError("이번 영상 요청의 견적을 먼저 확인하세요.")
+                else:
+                    check_budget(session, settings, plan_id, batch)
             except VideoSettingsError as exc:
                 raise AIVideoError(str(exc)) from None
             now = utcnow()
+            if cost_confirmation_only:
+                from newsflow.db.models import AppSetting
+                key = _cost_confirmation_key(plan_id, now)
+                session.add(AppSetting(key=key, value=json.dumps({"total":shown_total,"currency":settings.currency,"revision":revision})))
             if policy:
                 policy["generation_approvals"].append({"approved_at": now.isoformat(), "revision": revision,
                     "shown_total": shown_total, "currency": settings.currency,
@@ -761,6 +888,65 @@ class AIVideoCoordinator:
         return sum((Decimal(row.estimated_cost) for row in session.scalars(select(VideoAIUsage).where(
             VideoAIUsage.plan_id == plan_id, VideoAIUsage.created_at == approved_at,
             VideoAIUsage.status.in_(COUNTED)))), Decimal(0))
+
+    def confirm_automatic_preview(self, plan_id: int, revision: int, shown_total: str, confirmed: bool, *, cost_confirmation_only: bool = False) -> int:
+        """Record one plan-specific authorization, then use the existing cost gate once."""
+        if confirmed is not True:
+            raise AIVideoError("예상 비용과 자동 미리보기 제작 동의가 필요합니다.")
+        from newsflow.db.models import AppSetting
+        with self.sessions.begin() as session:
+            self._locked(session)
+            plan = self._plan(session, plan_id, revision)
+            contract = read_contract(session, plan_id)
+            if not contract or plan_policy(session, plan_id) or plan.confirmed_at or contract.get('auto_preview'):
+                raise AIVideoError("이 계획은 자동 제작을 새로 승인할 수 없습니다.", 409)
+            contract['auto_preview'] = {'state': 'armed', 'quoted_total': shown_total, 'version': 1}
+            session.get(AppSetting, f'ai_plan_contract:{plan_id}').value = json.dumps(contract, ensure_ascii=False)
+        try:
+            count = self.confirm_generation(plan_id, revision, shown_total, True, cost_confirmation_only=cost_confirmation_only)
+        except Exception:
+            with self.sessions.begin() as session:
+                row = session.get(AppSetting, f'ai_plan_contract:{plan_id}')
+                contract = json.loads(row.value)
+                contract['auto_preview']['state'] = 'blocked'
+                row.value = json.dumps(contract, ensure_ascii=False)
+            raise
+        self._advance_automatic_preview(plan_id)
+        return count
+
+    def _advance_automatic_preview(self, plan_id: int) -> None:
+        """Claim a ready preview once. A crash or failure never silently retries TTS."""
+        from newsflow.db.models import AppSetting
+        with self.sessions.begin() as session:
+            self._locked(session)
+            plan = session.get(AIVideoPlan, plan_id)
+            contract = read_contract(session, plan_id)
+            if not plan or not contract or (contract.get('auto_preview') or {}).get('state') != 'armed':
+                return
+            scenes = self._scenes(session, plan_id)
+            if (not plan.confirmed_at or plan.render_job_id is not None or plan.status == 'composing'
+                    or not scenes or any(s.source != 'generated' or s.status != 'ready' for s in scenes)):
+                return
+            contract['auto_preview']['state'] = 'claimed'
+            session.get(AppSetting, f'ai_plan_contract:{plan_id}').value = json.dumps(contract, ensure_ascii=False)
+            revision = plan.revision
+        try:
+            self.compose_automatic_preview(plan_id, revision, True)
+        except Exception:
+            with self.sessions.begin() as session:
+                row = session.get(AppSetting, f'ai_plan_contract:{plan_id}')
+                contract = json.loads(row.value)
+                contract['auto_preview']['state'] = 'blocked'
+                row.value = json.dumps(contract, ensure_ascii=False)
+                plan = session.get(AIVideoPlan, plan_id)
+                if plan:
+                    plan.message = '자동 합성을 시작하지 못했습니다. 기존 장면을 보관했으며 자동 재시도하지 않습니다.'
+            return
+        with self.sessions.begin() as session:
+            row = session.get(AppSetting, f'ai_plan_contract:{plan_id}')
+            contract = json.loads(row.value)
+            contract['auto_preview']['state'] = 'started'
+            row.value = json.dumps(contract, ensure_ascii=False)
 
     @staticmethod
     def _same_resolution(session: Session, last: VideoAIUsage, resolution: str) -> bool:
@@ -965,6 +1151,62 @@ class AIVideoCoordinator:
                 plan.message = "최종 합성을 시작하지 못했습니다. 제작 중인 영상이 끝난 뒤 다시 시도하세요."
             if isinstance(exc, (VideoError, TTSError)):
                 raise AIVideoError(str(exc), 409 if "실행 중" in str(exc) else 422) from None
+            raise
+        with self.sessions.begin() as session:
+            plan = session.get(AIVideoPlan, plan_id)
+            plan.render_job_id = job_id
+            self._refresh(session, plan)
+        return job_id
+
+    def compose_automatic_preview(self, plan_id: int, revision: int, authorized: bool) -> int:
+        """Compose a checked local preview without recording a human scene review.
+
+        This is deliberately limited to an explicitly authorized standalone full-AI
+        plan. It does not create clips, change provider, publish, or mark content reviewed.
+        """
+        if authorized is not True:
+            raise AIVideoError("자동 미리보기 제작 동의가 필요합니다.")
+        self._release_broken_clips(plan_id, revision)
+        with self.sessions.begin() as session:
+            self._locked(session)
+            plan = self._plan(session, plan_id, revision)
+            self._compose_open(session, plan)
+            if plan.status == 'composing' and plan.render_job_id is None:
+                raise AIVideoError("이전 합성 요청 상태를 먼저 확인하세요. 음성을 다시 요청하지 않습니다.", 409)
+            if plan.render_job_id is not None:
+                raise AIVideoError("이 계획의 기존 합성 결과를 먼저 확인하세요.", 409)
+            if not read_contract(session, plan_id) or plan_policy(session, plan_id):
+                raise AIVideoError("독립 전체 AI 영상 계획만 자동 미리보기를 만들 수 있습니다.", 409)
+            draft = session.get(ContentDraft, plan.draft_id)
+            if draft is None or draft.revision != plan.draft_revision:
+                raise AIVideoError(DRAFT_CHANGED, 409)
+            scenes = self._scenes(session, plan_id)
+            if not scenes or len(scenes) != len(draft.content.get('scenes', [])):
+                raise AIVideoError("대본과 장면 개수가 일치하지 않습니다.", 409)
+            specs = []
+            for scene in scenes:
+                digest = (scene.clip_meta or {}).get('sha256')
+                if (scene.source != 'generated' or scene.status != 'ready' or not scene.clip_name
+                        or not digest or self._digest(scene.clip_name) != digest
+                        or (scene.clip_meta or {}).get('unreadable')):
+                    raise AIVideoError(f"장면 {scene.position + 1}의 기존 영상 확인이 필요합니다.", 409)
+                specs.append({'material': '', 'clip': scene.clip_name,
+                              'clip_format': (scene.clip_meta or {}).get('format', 'mov'), 'sha256': digest})
+            plan.approved_at = utcnow()
+            plan.revision += 1
+            plan.status = 'composing'
+            plan.message = '자동 미리보기 합성 중 · 장면의 사람 검토는 별도입니다.'
+            draft_id, duration = plan.draft_id, plan.duration
+        try:
+            job_id = self.video.start_ai(plan_id, draft_id, duration, specs, self.clips)
+        except Exception as exc:
+            with self.sessions.begin() as session:
+                plan = session.get(AIVideoPlan, plan_id)
+                plan.approved_at = None
+                self._refresh(session, plan)
+                plan.message = '자동 미리보기 합성을 시작하지 못했습니다.'
+            if isinstance(exc, (VideoError, TTSError)):
+                raise AIVideoError(str(exc), 409 if '실행 중' in str(exc) else 422) from None
             raise
         with self.sessions.begin() as session:
             plan = session.get(AIVideoPlan, plan_id)
@@ -1192,8 +1434,10 @@ class AIVideoCoordinator:
         if not self._flush_submitted():
             return  # the database still refuses writes: send nothing new until the ids are stored
         with self.sessions() as session:
-            waiting = [s.id for s in session.scalars(
-                select(AIVideoScene).where(AIVideoScene.status == "waiting").order_by(AIVideoScene.updated_at, AIVideoScene.id))]
+            query = select(AIVideoScene).where(AIVideoScene.status == "waiting")
+            if hasattr(self, "manual_scope_plan_id"):
+                query = query.where(AIVideoScene.plan_id == self.manual_scope_plan_id)
+            waiting = [s.id for s in session.scalars(query.order_by(AIVideoScene.updated_at, AIVideoScene.id))]
         for scene_id in waiting:
             if self.stop.is_set():
                 return
@@ -1217,11 +1461,13 @@ class AIVideoCoordinator:
                     continue
                 plan = session.get(AIVideoPlan, scene.plan_id)
                 reported = self._reported(plan.id, session)
-                ready = self.readiness(submitting=True, reported=reported)
                 draft = session.get(ContentDraft, plan.draft_id) if plan else None
                 model = models.get(scene.model_path)
                 reserved = session.scalar(select(VideoAIUsage).where(
                     VideoAIUsage.scene_id == scene.id, VideoAIUsage.attempt == scene.attempt))
+                from newsflow.db.models import AppSetting
+                explicit_cost = bool(reserved and reserved.created_at and session.get(AppSetting, _cost_confirmation_key(plan.id, reserved.created_at)))
+                ready = self.readiness(submitting=True, reported=reported, cost_confirmed_flow=explicit_cost)
                 problem = None
                 try:
                     self.check_full_plan(session, plan)
@@ -1237,7 +1483,7 @@ class AIVideoCoordinator:
                     problem = "확인 뒤에 유료 생성 승인이 다시 저장되어 이전 확인으로는 제출하지 않았습니다. 예상 비용을 다시 확인하세요."
                 elif plan_currency_mismatch(session, plan.id, settings.currency):
                     problem = CURRENCY_CHANGED
-                elif self._execution_spent(session, plan.id, reserved.created_at) > settings.job_limit:
+                elif not explicit_cost and self._execution_spent(session, plan.id, reserved.created_at) > settings.job_limit:
                     problem = "1회 실행 한도가 확인 뒤에 낮아져 제출하지 않았습니다. 예상 비용을 다시 확인하세요."
                 elif draft is None or draft.revision != plan.draft_revision or not draft_is_real(session, draft):
                     problem = "대본이 바뀌었거나 체험 뉴스여서 제출하지 않았습니다."
@@ -1252,9 +1498,12 @@ class AIVideoCoordinator:
                 if not problem:
                     try:
                         # Re-checked at send time: a prompt saved under an older rule is never sent.
-                        prompt = provider_prompt(scene.prompt, opening=scene.position == 0,
-                                clip_timing=((scene.end_ms - scene.start_ms) / 1000, reserved.seconds))
                         contract = read_contract(session, plan.id) or plan_policy(session, plan.id)
+                        if contract and contract.get('origin') == 'original_trend_story':
+                            prompt = check_prompt(scene.prompt) + '\n\nOriginal fictional scene; maintain consistent objects and avoid on-screen text and logos.'
+                        else:
+                            prompt = provider_prompt(scene.prompt, opening=scene.position == 0,
+                                clip_timing=((scene.end_ms - scene.start_ms) / 1000, reserved.seconds))
                         if contract and contract.get("style") and contract["style"] not in scene.prompt:
                             style = contract["style"]
                             if (scene.position == 0 and scene.prompt.startswith(OPENING_HEADLINE)
@@ -1337,12 +1586,32 @@ class AIVideoCoordinator:
                 continue
         self.unsaved.append((scene_id, attempt, submission))
 
-    def _poll_active(self) -> None:
+    def poll_existing_plan(self, plan_id: int, revision: int) -> None:
+        """Explicitly check submitted work after restart, without submitting queued work."""
+        try:
+            self.lock.acquire(timeout=0)
+        except Timeout:
+            raise AIVideoError("다른 영상 상태 확인이 진행 중입니다.", 409) from None
+        try:
+            with self.sessions() as session:
+                plan = self._plan(session, plan_id, revision)
+                scenes = self._scenes(session, plan.id)
+                if not any(s.status in ("queued", "in_progress", "downloading") and s.request_id for s in scenes):
+                    raise AIVideoError("확인할 기존 요청이 없습니다.", 409)
+            self._poll_active(plan_id=plan_id)
+        finally:
+            self.lock.release()
+
+    def _poll_active(self, *, plan_id: int | None = None) -> None:
         settings = read_settings(self.sessions)
         provider = self.provider()
         with self.sessions() as session:
-            active = [(s.id, s.request_id, s.attempt) for s in session.scalars(
-                select(AIVideoScene).where(AIVideoScene.status.in_(("queued", "in_progress", "downloading"))))]
+            query = select(AIVideoScene).where(AIVideoScene.status.in_(("queued", "in_progress", "downloading")))
+            if plan_id is not None:
+                query = query.where(AIVideoScene.plan_id == plan_id)
+            if hasattr(self, "manual_scope_plan_id"):
+                query = query.where(AIVideoScene.plan_id == self.manual_scope_plan_id)
+            active = [(s.id, s.request_id, s.attempt) for s in session.scalars(query)]
         for scene_id, request_id, attempt in active:
             if self.stop.is_set():
                 return
@@ -1441,7 +1710,7 @@ class AIVideoCoordinator:
             if shutil.disk_usage(self.clips.root).free < MAX_CLIP_BYTES + DISK_MARGIN:
                 raise ClipDownloadError()
             fetched = provider.fetch(status, target, self.stop)
-            meta = probe_clip(target, min_seconds=min(1.0, max(0.5, seconds - 0.5)))
+            meta = probe_clip(target, self.video.engine.ffprobe, min_seconds=min(1.0, max(0.5, seconds - 0.5)))
         except Exception as exc:  # noqa: BLE001 - any failure closes this scene; the request id is kept
             target.unlink(missing_ok=True)
             low_disk = False
@@ -1510,7 +1779,10 @@ class AIVideoCoordinator:
 
     def has_work(self) -> bool:
         with self.sessions() as session:
-            return session.scalar(select(AIVideoScene.id).where(AIVideoScene.status.in_(ACTIVE)).limit(1)) is not None
+            query = select(AIVideoScene.id).where(AIVideoScene.status.in_(ACTIVE))
+            if hasattr(self, "manual_scope_plan_id"):
+                query = query.where(AIVideoScene.plan_id == self.manual_scope_plan_id)
+            return session.scalar(query.limit(1)) is not None
 
     def wake(self) -> None:
         """Start the worker thread when there is work; it exits by itself once nothing is active."""
@@ -1524,6 +1796,13 @@ class AIVideoCoordinator:
         while not self.stop.is_set():
             try:
                 self.tick()
+                with self.sessions() as session:
+                    query = select(AIVideoPlan.id).where(AIVideoPlan.status == 'review')
+                    if hasattr(self, 'manual_scope_plan_id'):
+                        query = query.where(AIVideoPlan.id == self.manual_scope_plan_id)
+                    ready_plans = list(session.scalars(query))
+                for plan_id in ready_plans:
+                    self._advance_automatic_preview(plan_id)
             except Exception:  # noqa: BLE001, S110 - the worker must survive one bad pass; state stays in SQLite
                 pass
             with self.thread_guard:

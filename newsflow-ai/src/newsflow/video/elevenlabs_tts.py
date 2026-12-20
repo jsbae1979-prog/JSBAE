@@ -414,4 +414,3 @@ class ElevenLabsTTS:
         self.synthesize_timed(text, target, voice, seconds, speech)
         if wav_duration(target) > seconds + .05:
             raise TTSError("외부 음성이 영상 길이를 초과했습니다.")
-
