@@ -1,0 +1,15 @@
+{% extends 'base.html' %}
+{% block title %}장면 직접 검토{% endblock %}
+{% block content %}
+<section class="easy-page"><h1>{{ clip.position }}번 장면 동작 확인</h1>
+<video controls playsinline preload="metadata" style="width:min(100%,320px);max-height:56vh" src="?review_media=true"></video>
+<p>{{ clip.expected }}</p>{% if clip.ungraded %}<p>공급사 검수 응답에서 판정을 읽지 못했습니다. 영상을 확인하고 사용할지 결정하세요.</p>{% else %}<p>자동 검수 의견 · {{ clip.audit.verdict.observation }}</p>{% endif %}
+<form method="post" action="/api/trend/runs/{{ run_id }}/remaining-scenes" class="creation-form">
+{{ csrf_field() }}
+<input type="hidden" name="revision" value="{{ clip.revision }}"><input type="hidden" name="binding" value="{{ clip.sha256 }}">
+<label>확인한 주체<select name="motion_reviewer" required><option value="local_editor">작업자 직접 확인</option><option value="codex">Codex 영상 확인</option></select></label>
+<label>확인한 시점(초)<input name="seen_seconds" type="number" step="0.01" min="0" max="{{ clip.seconds }}" required></label>
+<label>영상에서 확인한 내용<textarea name="review_note" minlength="8" maxlength="300" required></textarea></label>
+<label><input type="checkbox" name="consent" value="true" required> 위 시점의 장면을 확인했습니다.</label>
+<button type="submit">이 영상으로 제작 계속</button></form></section>
+{% endblock %}

@@ -12,7 +12,7 @@ def dist(monkeypatch):
     monkeypatch.setattr('newsflow.studio.resources.studio_dist_root',lambda:Path(os.environ['EDITORIAL_TEST_DIST']))
 
 @pytest.mark.parametrize('failed',[False,True])
-def test_standalone_selection_trash_and_preview(app,browser,monkeypatch,failed):
+def test_standalone_selection_trash_and_preview(app,browser,monkeypatch,failed,tmp_path):
     monkeypatch.setattr('newsflow.studio.resources.studio_dist_root',lambda:Path(os.environ['EDITORIAL_TEST_DIST']))
     with local_server(app) as origin:
         c=browser_context(browser,origin);p=c.new_page();posts=[];errors=[]
@@ -56,5 +56,5 @@ def test_standalone_selection_trash_and_preview(app,browser,monkeypatch,failed):
             expect(history.get_by_label('작업 6 선택',exact=True)).not_to_be_checked()
             p.reload();expect(history.get_by_role('checkbox')).to_have_count(1)
         assert posts==[['image:5']] and not errors
-        if not failed:p.screenshot(path=str(Path(os.environ['EDITORIAL_TEST_DIST']).parents[1]/'gallery-verified.png'))
+        if not failed:p.screenshot(path=str(tmp_path/'gallery-verified.png'))
         p.unroute_all(behavior='wait');c.unroute_all(behavior='wait');c.close()

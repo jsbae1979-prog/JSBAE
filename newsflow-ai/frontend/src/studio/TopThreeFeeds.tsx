@@ -233,6 +233,35 @@ export default function TopThreeFeeds({
       setMessage('제작 상태를 저장했습니다.');
     });
   }
+  async function runCostApproved() {
+    if (!batch || busy || !ready || !batch.costReview?.ready || !batch.costReview?.quoteHash) return;
+    await local(async () => {
+      stop.current = false;
+      setStopRequested(false);
+      let b = await post(`/api/feed-batches/${batch.id}/cost-review`, {
+        revision: batch.revision, limit: 'estimate_only',
+        quote_hash: batch.costReview.quoteHash, consent: true,
+      });
+      show(b);
+      if (!b.costReview?.approved || b.costReview?.approvalSource !== 'explicit_estimate')
+        throw Error('표시된 비용과 이미지 생성 범위를 다시 확인하세요.');
+      if (b.paused) {
+        b = await post(`/api/feed-batches/${b.id}/change`, { revision: b.revision, action: 'resume' });
+        show(b);
+      }
+      while (!stop.current && b.items.some((x: Item) => x.status === 'pending')) {
+        setRunningRank(b.items.find((x: Item) => x.status === 'pending')?.rank ?? null);
+        b = await post(`/api/feed-batches/${b.id}/step`, { consent: true, reviewed: true });
+        show(b);
+        if (!b.canGenerate || b.items.some((x: Item) => ['unknown', 'failed'].includes(x.status))) break;
+      }
+      if (stop.current) {
+        b = await post(`/api/feed-batches/${b.id}/change`, { revision: b.revision, action: 'pause' });
+        show(b);
+      }
+      setMessage('제작 상태를 저장했습니다. 실제 게시되지 않았습니다.');
+    });
+  }
   const [regenerate, setRegenerate] = useState<Item | null>(null);
   const dialogs = (
     <>
@@ -433,6 +462,7 @@ export default function TopThreeFeeds({
           load,
           refreshCosts,
           runSettings,
+          runCostApproved,
           setMessage,
           approve: (item?: Item) => {
             if (

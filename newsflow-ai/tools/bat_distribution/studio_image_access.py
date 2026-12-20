@@ -20,6 +20,13 @@ _REQUEST=ContextVar('studio_image_request',default=None)
 _KEY=ContextVar('studio_image_key',default=None)
 
 
+def authorize_manual_quote(identifier, fingerprint_value):
+    active = _REQUEST.get()
+    if not active or active.get('draft') != identifier or active.get('used'):
+        raise PublishingError('현재 이미지 승인 요청을 확인하세요.')
+    active['manual_quote'] = fingerprint_value
+
+
 class _Generation(ImageGenerationService):
     def __init__(self,owner,adapter=None):
         self.owner=owner
@@ -32,6 +39,8 @@ class _Generation(ImageGenerationService):
         identifier=active['draft'];studio=owner.app.state.image_studio
         row=studio.get(identifier)
         reference=studio.asset(row.options['reference']).read_bytes() if row.options.get('reference') else None
+        if row.options.get('references'):
+            reference=[studio.asset(name).read_bytes() for name in row.options['references']]
         if (style!='studio' or article_id is not None or analysis_id is not None or rank is not None
                 or context!={'image_studio_draft':identifier} or kw.get('draft_id')!=identifier
                 or prompt!=row.result['prompt'] or kw.get('execution')!=row.options['selection']
@@ -48,16 +57,23 @@ class _Generation(ImageGenerationService):
                 scope=owner.ready.account_scope();limit=owner.ready.standing_limit()
                 if not scope or not owner.ready(row.options['selection'])['modelVerified']:
                     raise PublishingError('설정에서 선택한 OpenAI 이미지 모델의 API 연결을 확인하세요.')
-                if not limit:
+                if not limit and not active.get('manual_quote'):
                     raise PublishingError('설정에서 OpenAI 이미지 사용 승인과 작업당 한도를 저장하세요.')
-                estimate=rates.estimate(row.options['selection'],prompt,now=time.time())
-                if reference is not None:
-                    raise PublishingError('참조 이미지 입력 비용은 아직 계산할 수 없습니다. 현재는 참조 이미지 없는 새 이미지 생성만 지원합니다.')
-                if money(estimate['reserveUsd'])>money(limit):
+                refs=reference if isinstance(reference,list) else [reference] if reference is not None else []
+                studio_quote = active.get('character_quote')
+                hashes = [sha256(raw).hexdigest() for raw in refs]
+                matching = ((row.options.get('purpose') == 'trend_scene' and active.get('trend_reference_sha256') == hashes)
+                            or (studio_quote is not None and (row.options.get('purpose') == 'character_scene'
+                                or row.options.get('purpose') == 'character_reference' and active.get('portrait_edit') is True)
+                                and active.get('character_reference_sha256') == hashes))
+                if refs and not matching:
+                    raise PublishingError('승인된 장면의 참조 이미지를 확인하세요.')
+                estimate=studio_quote or rates.estimate(row.options['selection'],prompt,now=time.time(),reference_count=len(refs))
+                if not active.get('manual_quote') and money(estimate['reserveUsd'])>money(limit):
                     raise PublishingError('이미지 예상 비용의 계획 예산이 설정된 작업 한도를 넘습니다. 품질·크기 또는 한도를 확인하세요.')
                 state={**estimate,'accountScope':scope,'limitUsd':limit,'billingStatus':'unconfirmed',
                        'dispatchState':'not_sent','binding':fingerprint([prompt,row.options['selection'],
-                            sha256(reference).hexdigest() if reference else None])}
+                            [sha256(raw).hexdigest() for raw in refs] if refs else None])}
                 owner.save(identifier,state)
                 active.update(scope=scope,limit=limit,selection=row.options['selection'])
                 token=_KEY.set(owner)
@@ -67,7 +83,7 @@ class _Generation(ImageGenerationService):
                     output=super()._generate(article_id,analysis_id,rank,style,context,prompt,**kw)
                 finally:_KEY.reset(token)
                 with owner.app.state.sessions() as session:generated=session.get(IntelligenceRun,output)
-                usage=generated.result.get('usage');cost=rates.usage_cost(usage)
+                usage=generated.result.get('usage');cost=rates.usage_cost(usage,reference=reference is not None)
                 state.update(generationId=output,billingStatus='usage_unconfirmed',billingVerified=False)
                 if cost is not None:
                     state.update(observedUsd=cost,usage=deepcopy(usage),billingStatus='usage_calculated',
@@ -97,7 +113,7 @@ class StudioImageAccess:
         active=_REQUEST.get()
         if (provider!='openai' or _KEY.get() is not self or not active or active.get('owner') is not self
                 or not active.get('used') or active.get('scope')!=self.ready.account_scope()
-                or active.get('limit')!=self.ready.standing_limit()
+                or (not active.get('manual_quote') and active.get('limit')!=self.ready.standing_limit())
                 or not self.ready(active['selection'])['modelVerified']):
             raise CredentialError('현재 승인된 이미지 요청에서만 키를 사용할 수 있습니다.')
 

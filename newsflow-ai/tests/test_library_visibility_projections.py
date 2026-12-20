@@ -61,7 +61,12 @@ def test_publishing_candidates_only_complete_media_but_history_is_preserved(app,
     assert {key:after['collections'][key] for key in retained}==retained
     workspace=client.get('/api/studio/workspace').json()
     assert fixed['published'] not in {row['id'] for row in workspace['projects']}
-    assert incomplete in {row['id'] for row in workspace['projects']}
+    # Unfinished episodes belong to the archive, not the finished media shelf.
+    assert incomplete not in {row['id'] for row in workspace['projects']}
+    jobs = client.get('/api/studio/modules/characters').json()['collections']['jobs']
+    archived = next(job for job in jobs if job['id'] == incomplete.split(':')[1])
+    assert archived['state'] == 'clips_review' and not archived.get('trashed')
+    assert not archived.get('mediaUrl')
     # Query parameters cannot switch the public list back into an archival view.
     assert client.get('/api/studio/workspace?include_library_hidden=true').json()['projects']==workspace['projects']
     assert post(client,'restore',[fixed['published'],complete]).status_code==200

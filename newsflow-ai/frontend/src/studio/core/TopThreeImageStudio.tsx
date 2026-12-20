@@ -66,7 +66,7 @@ function FeedLayout({
     setActive(item.rank);
     setPreview({ batchId: batch.id, rank: item.rank });
   }
-  const productionStatus = b && (
+  const productionDetails = b && (
             <Panel title={`작업 #${b.id} · 제작 상태`}>
               <FeedGenerationProgress
                 batch={b}
@@ -75,9 +75,7 @@ function FeedLayout({
                 stopping={f.stopRequested}
                 message={f.message}
               />
-              {b.costReview?.settingsLimitUsd && <p>작업 한도 US${b.costReview.settingsLimitUsd} · 설정값 사용</p>}
               <button className="primary" disabled={blocked} onClick={()=>{
-                if(b.costReview?.settingsLimitUsd){if(b.items.some((x:Item)=>x.status==='pending'))f.runSettings();else f.runSettings({action:'regenerate',rank:active,consent:true,reviewed:true});return;}
                 setCostOpen(true);
               }}>
                 {b.items.some((x:Item)=>x.status==="pending") ? "이미지 생성" : `TOP ${active} 이미지 다시 만들기`}
@@ -104,13 +102,13 @@ function FeedLayout({
                   className="primary"
                   disabled={
                     blocked ||
-                    !b.canGenerate ||
+                    (!b.simulation && (!b.costReview?.ready || !b.costReview?.quoteHash)) ||
                     b.items.some((x: Item) =>
                       ["unknown", "running"].includes(x.status),
                     ) ||
                     !b.items.some((x: Item) => x.status === "pending")
                   }
-                  onClick={() => {setCostOpen(false);f.approve();}}
+                  onClick={() => {setCostOpen(false); if (b.simulation) f.approve(); else void f.runCostApproved();}}
                 >
                   {b.plannedImages === 1
                     ? "선택 뉴스 생성 · 비용 승인"
@@ -148,9 +146,20 @@ function FeedLayout({
               )}
             </Panel>
           );
+  const completed = b && !f.busy && b.items.length > 0 && b.items.every((x:Item)=>x.status === 'success');
+  const productionStatus = completed ? (
+    <details className="feed-completed-status">
+      <summary>
+        <strong>작업 #{b.id} · 이미지 생성 완료</strong>
+        <span>{b.items.length}/{b.items.length}개 완료</span>
+        <span>상세 보기</span>
+      </summary>
+      {productionDetails}
+    </details>
+  ) : productionDetails;
   return (
     <div className="core-top3">
-      <div className="photo-feed-grid">
+      <div className={`photo-feed-grid${b?.feedStyle==='ai_design_v1' ? ' complete-feed-grid' : ''}`}>
         <div className="core-top3-left">
           {tabs}
           <Panel title="뉴스 선택" className="core-top3-news">
@@ -280,8 +289,9 @@ function FeedLayout({
           </Panel>
 
         </div>
-        {b?.feedStyle==='ai_design_v1' ? <CompleteFeedEditor statusPanel={productionStatus} batch={b} rank={active} f={f} onSelect={setActive} csrf={c.view?.csrfToken??""}/> : b?.items.some((x: Item) => x.rank === active) ? (
+        {b?.feedStyle==='ai_design_v1' ? <CompleteFeedEditor c={c} statusPanel={productionStatus} batch={b} rank={active} f={f} onSelect={setActive} csrf={c.view?.csrfToken??""}/> : b?.items.some((x: Item) => x.rank === active) ? (
           <PhotoFeedEditor
+            c={c}
             statusPanel={productionStatus}
             key={`${b.id}:${active}:${b.items.find((x:Item)=>x.rank===active)?.generation_id??"none"}`}
             batch={b}

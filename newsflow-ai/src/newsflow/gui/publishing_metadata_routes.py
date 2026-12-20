@@ -1,5 +1,6 @@
 """Authenticated local copy editing and explicit AI suggestions; never SNS execution."""
 import json
+from typing import Literal
 from fastapi import APIRouter, Form, HTTPException, Request
 from filelock import Timeout
 from pydantic import ValidationError
@@ -34,8 +35,9 @@ def save(request:Request,project_id:str=Form(max_length=65),source_hash:str=Form
 @router.post('/api/studio/publishing/copy/review')
 def review(request:Request,project_id:str=Form(max_length=65),source_hash:str=Form(min_length=64,max_length=64),
            revision:int=Form(ge=0),copy_payload:str=Form(alias="copy",max_length=12000),provider:str=Form(max_length=20),
-           request_id:str=Form(min_length=32,max_length=32),consent:bool=Form(False)):
-    return safe(lambda:service(request).review(project_id,source_hash,revision,json.loads(copy_payload),provider,request_id,consent))
+           request_id:str=Form(min_length=32,max_length=32),consent:bool=Form(False),
+           platform:Literal['','youtube','instagram']=Form('')):
+    return safe(lambda:service(request).review(project_id,source_hash,revision,json.loads(copy_payload),provider,request_id,consent,platform))
 
 @router.post('/api/studio/publishing/copy/apply')
 def apply(request:Request,project_id:str=Form(max_length=65),source_hash:str=Form(min_length=64,max_length=64),

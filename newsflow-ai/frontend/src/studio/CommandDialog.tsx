@@ -237,6 +237,9 @@ function choices(
   if (f.name === "quality") return Object.entries(c.qualities ?? {});
   if (f.name === "duration")
     return [
+      ...(["curation_generate", "video_ai_create_plan"].includes(action.id)
+        ? [15, 20, 25, 35].map((seconds): [string, string] => [String(seconds), seconds + "초"])
+        : []),
       ["30", "30초"],
       ["45", "45초"],
       ["60", "60초"],
@@ -448,6 +451,20 @@ export function CommandDialog({
   );
   const [files, setFiles] = useState<Record<string, File>>({});
   const [error, setError] = useState("");
+  const [referenceOptions, setReferenceOptions] = useState<string[]>([]);
+  useEffect(() => {
+    if (!action.fields.some(field => field.name === "reference_asset")) return;
+    const controller = new AbortController();
+    fetch("/api/studio/modules/characters?section=reference-options", {signal: controller.signal})
+      .then(async response => {
+        if (!response.ok) throw Error();
+        const {referenceAssets} = await response.json();
+        if (!Array.isArray(referenceAssets)) throw Error();
+        if (!controller.signal.aborted) setReferenceOptions(referenceAssets);
+      })
+      .catch(() => { if (!controller.signal.aborted) setError("저장한 참조 소재 목록을 불러오지 못했습니다."); });
+    return () => controller.abort();
+  }, [action.id, action.fields]);
   const [busy, setBusy] = useState(false);
   const [checkingConnection, setCheckingConnection] = useState(false);
   const [retrySourceRunId, setRetrySourceRunId] = useState<number | undefined>();
@@ -455,6 +472,30 @@ export function CommandDialog({
   useEffect(() => { if (busy) setTerminalStatus(null); }, [busy]);
   const [ack, setAck] = useState(false);
   const [responseSummary, setResponseSummary] = useState<Item | null>(null);
+  const [videoEstimate, setVideoEstimate] = useState<Item | null>(null);
+  const [videoEstimateRevision, setVideoEstimateRevision] = useState<number | null>(null);
+  const [videoEstimateError, setVideoEstimateError] = useState("");
+  const videoConfirm = action.id === "video_ai_confirm";
+  useEffect(() => {
+    if (!videoConfirm) return;
+    setVideoEstimate(null);
+    setVideoEstimateRevision(null);
+    setVideoEstimateError("");
+    const id = Number(values.plan_id);
+    if (!Number.isSafeInteger(id) || id < 1) { setVideoEstimateError("영상 계획을 확인하세요."); return; }
+    const controller = new AbortController();
+    fetch(`/api/video/ai/plans/${id}/estimate`, {credentials:"same-origin", signal:controller.signal})
+      .then(async response => {
+        if (!response.ok) throw new Error("영상 견적을 불러오지 못했습니다.");
+        const data = await response.json();
+        if (Number(data.revision) !== Number(values.revision) || !data.estimate)
+          throw new Error("계획이 변경됐습니다. 창을 닫고 다시 확인하세요.");
+        setVideoEstimate(data.estimate);
+        setVideoEstimateRevision(Number(data.revision));
+      }).catch(err => { if (!controller.signal.aborted) setVideoEstimateError(err instanceof Error ? err.message : "영상 견적을 확인하세요."); });
+    return () => controller.abort();
+  }, [videoConfirm, values.plan_id, values.revision]);
+  const videoEstimateReady = !videoConfirm || (videoEstimateRevision === Number(values.revision) && videoEstimate?.can_submit === true && typeof videoEstimate.total === "string" && videoEstimate.scenes?.length > 0);
   const [clipDurations, setClipDurations] = useState<Record<string, number>>(
     {},
   );
@@ -541,13 +582,28 @@ export function CommandDialog({
     ...action,
     fields: localRender
       ? action.fields.filter((f) => ["job_id", "reviewed"].includes(f.name))
-      : [...action.fields, ...dynamic],
+      : [...action.fields.filter(f => (!videoConfirm || f.name !== "shown_total") && (action.id !== "creation_generate" || f.name !== "cost_fingerprint")), ...dynamic],
   };
   const quoteSubmit = action.id === "character_act_submit";
   const quotePrepare = action.id === "character_act_prepare";
   const registeredRSS = action.id === "routes_collect";
   const compactCharacter = quoteSubmit || quotePrepare;
   const compactImage = action.id === "creation_generate";
+  const [imageCost, setImageCost] = useState<{ estimatedUsd: string; fingerprint: string; draft: number } | null>(null);
+  useEffect(() => {
+    if (action.id !== "creation_generate" || !Number.isSafeInteger(Number(values.identifier)) || Number(values.identifier) < 1) {
+      setImageCost(null); return;
+    }
+    const draft = Number(values.identifier);
+    let active = true;
+    setImageCost(null); setAck(false);
+    fetch(`/api/image-studio/${draft}/cost`, { credentials: "same-origin", cache: "no-store" })
+      .then(async response => { if (!response.ok) throw Error(); return response.json(); })
+      .then(data => { if (active && typeof data.estimatedUsd === "string" && /^[a-f0-9]{64}$/.test(data.fingerprint)) setImageCost({ ...data, draft }); })
+      .catch(() => { if (active) setImageCost(null); });
+    return () => { active = false; };
+  }, [action.id, values.identifier]);
+  const imageCostReady = !compactImage || imageCost?.draft === Number(values.identifier);
   const imageDraft = view.collections.drafts?.find(x => x.id === Number(values.identifier));
   const collectionAnalysis = action.id === "curation_analyze";
   const serpapiCollect = action.id === "serpapi_collect";
@@ -600,7 +656,7 @@ export function CommandDialog({
   async function submit(e: React.FormEvent, retryFailedRunId?: number) {
     e.preventDefault();
     const retrying = retryFailedRunId !== undefined && collectionAnalysis && Number.isSafeInteger(retryFailedRunId) && retryFailedRunId > 0;
-    if (busy || (risky && !ack) || (compactConsent && !ack && !retrying) || !quoteReady || !analysisReady || !collectionReady || !newsScriptReady || !registrationReady) return;
+    if (busy || (risky && !ack) || (compactConsent && !ack && !retrying) || !quoteReady || !analysisReady || !collectionReady || !newsScriptReady || !registrationReady || !videoEstimateReady || !imageCostReady) return;
     if (localRender && (!localRender.ready || values.reviewed !== true)) {
       setError("실제 합성 대상 영상을 확인한 뒤 장면 검토를 체크하세요.");
       return;
@@ -617,7 +673,7 @@ export function CommandDialog({
         : compactConsent ? { ...values, consent: ack || retrying, reviewed: ack || retrying, ...(categoryRSS ? {permission: ack} : {}) } : values,
         view,
         files,
-        localRender ? {} : { ...(context.__extra ?? {}), ...(retrying ? {retry_failed_run_id: retryFailedRunId} : {}) },
+        localRender ? {} : { ...(context.__extra ?? {}), ...(retrying ? {retry_failed_run_id: retryFailedRunId} : {}), ...(videoConfirm ? {shown_total:videoEstimate?.total} : {}), ...(compactImage ? {cost_fingerprint:imageCost?.fingerprint} : {}) },
       );
       if (collecting && typeof context.__collectionProgress === "function") context.__collectionProgress("accepted");
       onSaved();
@@ -680,7 +736,9 @@ export function CommandDialog({
       view.catalog.operationsItems?.[f.name] ??
       view.catalog.listening?.items?.[f.name] ??
       label(f.name);
-    const opts = choices(f, view, values, action);
+    const opts = f.name === "reference_asset"
+      ? referenceOptions.map((name): [string, string] => [name, name])
+      : choices(f, view, values, action);
     const v = values[f.name] ?? f.default;
     if (action.id === "intelligence_analyze" && f.name === "article_ids" && context.articleTitle)
       return <p className="bound-field" key={f.name}>분석 대상 <strong>{context.articleTitle}</strong></p>;
@@ -867,11 +925,21 @@ export function CommandDialog({
             </p>
           ) : (
             <>
+              {videoConfirm && <section aria-label="장면별 예상 비용">
+                {context.__extra?.automatic_preview === true && <p>장면 생성이 끝나면 내레이션과 자막을 넣어 검토용 영상을 자동으로 합성합니다.</p>}
+                {videoEstimateError ? <p role="alert">{videoEstimateError}</p> : !videoEstimate ? <p role="status">영상 견적을 확인하는 중입니다.</p> : <>
+                  <p>AI 영상 예상 비용: {videoEstimate.currency} {videoEstimate.total}</p>
+                  <ul>{(videoEstimate.scenes ?? []).map((scene: Item) => <li key={scene.position}>장면 {Number(scene.position)+1} · {scene.seconds}초 · {videoEstimate.currency} {scene.usable ? scene.cost : "확인 불가"}</li>)}</ul>
+                  <p>예상 금액이며 실제 청구액과 다를 수 있습니다. 음성 비용은 별도입니다.</p>
+                  {(videoEstimate.problems ?? []).map((problem: string, index: number) => <p role="alert" key={index}>{problem}</p>)}
+                  {(videoEstimate.notices ?? []).map((notice: string, index: number) => <p key={index}>{notice}</p>)}
+                </>}
+              </section>}
               {action.id === "video_ai_save_model_route" && <p>모델 설정만 저장합니다. 영상 생성 비용은 제작 전 견적에서 확인합니다.</p>}
               {action.id === "serpapi_settings" && <p>키를 비우면 기존 키를 유지합니다. 저장은 연결 테스트나 뉴스 조회를 실행하지 않습니다.</p>}
               {compactReview && (
                 <section className="compact-command-review" aria-label="이번 작업 확인">
-                  {compactImage ? <><p>{imageDraft?.title ?? `이미지 초안 #${values.identifier}`}</p><p className="muted">{imageDraft?.selection?.model} · {imageDraft?.selection?.size} · {imageDraft?.selection?.quality}</p></> : modelRegistration ? <><div className="form-grid">{effective.fields.filter(f=>["path","resolution"].includes(f.name)).map(field)}</div>
+                  {compactImage ? <><p>{imageDraft?.title ?? `이미지 초안 #${values.identifier}`}</p><p className="muted">{imageDraft?.selection?.model} · {imageDraft?.selection?.size} · {imageDraft?.selection?.quality}</p><p role="status">예상 비용: {imageCostReady && imageCost ? `US$${imageCost.estimatedUsd}` : "확인 중 또는 비용 확인 불가"} · 실제 청구액은 다를 수 있습니다.</p></> : modelRegistration ? <><div className="form-grid">{effective.fields.filter(f=>["path","resolution"].includes(f.name)).map(field)}</div>
                     {!registrationReady&&<p>추가할 모델과 지원 화질을 선택하세요.</p>}</> : registeredRSS ? <p>이전 목록을 비우고 등록·활성화된 공개 RSS를 새로 수집합니다. 저장된 제작 이력은 유지됩니다.</p>
                     : newsScript ? <><p>{selectedNews?.title ?? "선택 기사를 확인하세요."}</p>
                         <dl className="property-list"><div><dt>대본 AI</dt><dd>{view.formDefaults?.intelligence_generate?.provider} · {view.formDefaults?.intelligence_generate?.model}</dd></div></dl>
@@ -893,7 +961,6 @@ export function CommandDialog({
                           <div><dt>영상 모델</dt><dd>{view.catalog.characterStudio?.models?.[quoteJob?.model] ?? quoteJob?.model}</dd></div>
                           <div><dt>영상</dt><dd>{quoteJob?.scenes?.length ?? 0}장면 · {quoteJob?.plannedDurationSeconds ?? quoteJob?.duration}초</dd></div>
                           <div><dt>공식 영상 견적</dt><dd>US${quoteJob?.quote_total_usd ?? "미확정"}</dd></div>
-                          <div><dt>편당 상한</dt><dd>US${quoteJob?.episode_limit ?? "미설정"}</dd></div>
                         </dl>
                       </>}
                   {quoteSubmit && !quoteReady ? <div role="status">
@@ -903,7 +970,7 @@ export function CommandDialog({
                   </div> : compactConsent && analysisReady && <label className="check-field approval">
                     <input type="checkbox" checked={ack} onChange={event => setAck(event.target.checked)}
                       aria-label={compactImage ? "이미지 생성 승인" : categoryRSS ? "공개 분야 RSS 수집 승인" : newsScript ? "선택 기사 유료 대본 생성 승인" : serpapiCollect ? "SerpApi 수집 사용량 승인" : collectionAnalysis ? "현재 수집 회차의 유료 분석 승인" : quotePrepare ? "참조 이미지 전송·스토리 검토 확인" : "표시된 견적과 검토한 내용으로 영상 생성 승인"}/>
-                    {compactImage ? "내용·출처를 확인했으며, 설정된 작업 예산 내 이미지 생성에 동의합니다." : categoryRSS ? "선택한 분야의 공개 RSS 수집과 출처 표시에 동의합니다." : newsScript ? "선택한 기사로 유료 대본 생성을 진행합니다." : serpapiCollect ? "표시된 검색 횟수와 외부 수집에 동의합니다." : collectionAnalysis ? "표시된 수집 기사와 모델의 유료 분석에 동의합니다." : quotePrepare ? "참조 이미지 전송과 검토한 스토리의 견적 조회에 동의합니다."
+                    {compactImage ? "내용·출처를 확인했으며, 설정된 작업 예산 내 이미지 생성에 동의합니다." : categoryRSS ? "선택한 분야의 공개 RSS 수집과 출처 표시에 동의합니다." : newsScript ? "선택 기사 원문을 읽고 AI로 대본 작성과 원문 검사를 진행합니다(각 1회 유료). 원문이 없으면 중단합니다." : serpapiCollect ? "표시된 검색 횟수와 외부 수집에 동의합니다." : collectionAnalysis ? "표시된 수집 기사와 모델의 유료 분석에 동의합니다." : quotePrepare ? "참조 이미지 전송과 검토한 스토리의 견적 조회에 동의합니다."
                       : `검토한 이미지·스토리와 위 견적으로 영상 생성을 승인합니다. 실패하면 자동 재요청하지 않습니다.`}
                   </label>}
                 </section>
@@ -1074,7 +1141,7 @@ export function CommandDialog({
               (view.dataOrigin === "development-fixtures" &&
                 action.fields.some((f) => secrets.test(f.name))) ||
               action.unsupported ||
-              !view.commandsAvailable || !collectionReady || !newsScriptReady || !registrationReady ||
+              !view.commandsAvailable || !collectionReady || !newsScriptReady || !registrationReady || !videoEstimateReady || !imageCostReady ||
               (risky && !ack) ||
               (compactConsent && !ack) || !quoteReady || !analysisReady ||
               (!!localRender &&

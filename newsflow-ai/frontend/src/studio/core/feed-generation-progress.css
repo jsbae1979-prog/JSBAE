@@ -8,3 +8,11 @@
 .core-top3 .feed-generation-spinner{width:14px;height:14px;border:2px solid #315671;border-top-color:#73eeff;border-radius:50%;animation:feed-progress-spin 1s linear infinite}
 @keyframes feed-progress-spin{to{transform:rotate(360deg)}}
 @media(prefers-reduced-motion:reduce){.core-top3 .feed-generation-spinner{animation:none}}
+.core-top3 .feed-completed-status{border:1px solid #284d6c;border-radius:10px;background:#0b1a30}
+.core-top3 .feed-completed-status summary{display:flex;align-items:center;gap:8px 16px;flex-wrap:wrap;padding:10px 14px;cursor:pointer;list-style:none}
+.core-top3 .feed-completed-status summary::-webkit-details-marker{display:none}
+.core-top3 .feed-completed-status summary strong{color:#79e9ff}
+.core-top3 .feed-completed-status summary span:last-child{margin-left:auto;color:#b7cbea}
+.core-top3 .feed-completed-status summary span:last-child::after{content:' ▾'}
+.core-top3 .feed-completed-status[open] summary span:last-child::after{content:' ▴'}
+.core-top3 .feed-completed-status > .core-panel{margin:0;border:0}

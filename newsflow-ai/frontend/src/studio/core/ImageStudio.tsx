@@ -12,7 +12,6 @@ import {
 import { safeMedia, type Item } from "../contracts";
 import {
   Panel,
-  Media,
   Empty,
   State,
   Select,
@@ -22,6 +21,7 @@ import {
 import { imagePrompt, imageDescription } from "./imagePrompt";
 import FeedImageHistory from "./FeedImageHistory";
 import ImageResultPreview from "./ImageResultPreview";
+import ImageMotionPanel from "./ImageMotionPanel";
 export default function ImageStudio({
   c,
   tabs,
@@ -30,6 +30,7 @@ export default function ImageStudio({
   tabs: ReactNode;
 }) {
   const [textMode, setTextMode] = useState("auto");
+  const [videoOpen,setVideoOpen]=useState(false);
   const [preparing, setPreparing] = useState(false);
   const [prepareError, setPrepareError] = useState("");
   const prepareLock = useRef(false);
@@ -38,13 +39,17 @@ export default function ImageStudio({
   const [preview, setPreview] = useState<Item | null>(null);
   const knownIds = useRef<Set<number>>(new Set());
   const promptInput = useRef<HTMLTextAreaElement>(null);
+  const [topicBusy, setTopicBusy] = useState(false);
+  const [topicNote, setTopicNote] = useState("");
+  const [topicReview, setTopicReview] = useState<{id:string, token:string} | null>(null);
+
   const [prompt, setPrompt] = useState(""),
     [style, setStyle] = useState(""),
     [options, setOptions] = useState<Item>({}),
-    [id, setId] = useState<number | null>(null);
+    [id, setId] = useState<number | null>(()=>Number(new URLSearchParams(location.search).get("draft_id")) || null);
   const drafts = c.list("drafts").map((x): Item => {
     const display = imageDescription(String(x.prompt || x.title || ""));
-    return {...x, title:display.title, displayDescription:display.description, displayRequest:display.request};
+    return {...x, title:display.title, displayStyle:display.style, displayRequest:display.request};
   }),
     selected = newMode ? undefined : drafts.find((x) => x.id === id) ?? drafts[0],
     success = drafts.filter(
@@ -60,8 +65,28 @@ export default function ImageStudio({
   }, [drafts, newMode]);
   function startNew() {
     knownIds.current = new Set(drafts.map(x => x.id));
-    setNewMode(true); setId(null); setPrompt(""); setImageText(""); setTextMode("auto"); setPreview(null); setPrepareError("");
+    setNewMode(true); setId(null); setPrompt(""); setImageText(""); setTextMode("auto"); setPreview(null); setPrepareError("");setVideoOpen(false); setTopicNote(""); setTopicReview(null);
     promptInput.current?.focus();
+  }
+  async function suggestTopic() {
+    if (prepareLock.current || !c.view?.commandsAvailable || !c.view.csrfToken) return;
+    prepareLock.current = true; setPreparing(true); setTopicBusy(true); setTopicNote("");
+    try {
+      const id = topicReview?.id ?? crypto.randomUUID().replaceAll("-", "");
+      const response = await fetch("/api/image-studio/topic", {method:"POST", credentials:"same-origin",
+        headers:{Accept:"application/json"}, body:new URLSearchParams({csrf_token:c.view.csrfToken,
+          request_id:id, consent:"true", review_token:topicReview?.token ?? ""})});
+      const data = await response.json();
+      if (response.status === 409 && typeof data.review_token === "string") {
+        setTopicReview({id,token:data.review_token}); setTopicNote(data.detail); return;
+      }
+      setTopicReview(null);
+      if (!response.ok || typeof data.topic !== "string" || !data.topic.trim() || typeof data.caption !== "string" || !data.caption.trim())
+        throw new Error(typeof data.detail === "string" ? data.detail : "Claude 주제 생성 상태를 확인하세요.");
+      setPrompt(data.topic); setImageText(data.caption); if (textMode !== "none") setTextMode("manual");
+    } catch (error) {
+      setTopicNote(error instanceof Error ? error.message : "Claude 주제를 받지 못했습니다.");
+    } finally { prepareLock.current=false; setPreparing(false); setTopicBusy(false); }
   }
   const styles = [
       "3D 애니메이션",
@@ -93,19 +118,25 @@ export default function ImageStudio({
     finally { prepareLock.current = false; setPreparing(false); }
   }
   function choose(x: Item) {
-    setNewMode(false); setId(x.id);
+    setNewMode(false); setId(x.id); setVideoOpen(false);
   }
   return (
     <>
       <div className="core-image-grid">
         <div className="core-image-input">
           {tabs}
-          <Panel title="이미지 주제 입력" tools={<button type="button" disabled={preparing} onClick={startNew}>새로 만들기</button>}>
+          <Panel title="이미지 주제 입력" tools={<>
+            <button type="button" disabled={preparing || !c.view?.csrfToken || !c.view.commandsAvailable}
+              onClick={suggestTopic} title="연결된 Claude로 주제 1개 생성 · API 사용료 발생">
+              {topicBusy ? "Claude 생성 중…" : topicReview ? "확인 · 주제 1개 생성" : "AI 주제 무작위 · Claude"}
+            </button>
+            <button type="button" disabled={preparing} onClick={startNew}>새로 만들기</button></>}>
+            {topicNote && <p role="status">{topicNote}</p>}
             <label>
               프롬프트
               <textarea
                 ref={promptInput}
-                aria-label="이미지 프롬프트"
+                disabled={topicBusy} aria-label="이미지 프롬프트"
                 maxLength={3500}
                 placeholder="만들고 싶은 이미지를 설명해 주세요."
                 value={prompt}
@@ -113,27 +144,30 @@ export default function ImageStudio({
               />
             </label>
             <label>이미지 문구
-              <select aria-label="이미지 문구 만들기" value={textMode} onChange={e => setTextMode(e.target.value)}>
+              <select disabled={topicBusy} aria-label="이미지 문구 만들기" value={textMode} onChange={e => setTextMode(e.target.value)}>
                 <option value="auto">AI가 문구와 디자인 만들기</option>
                 <option value="manual">문구 직접 입력</option><option value="none">문구 없이</option>
               </select>
             </label>
             {textMode === "manual" && <label>이미지에 넣을 짧은 문구
-              <input aria-label="이미지에 넣을 짧은 문구" maxLength={120} value={imageText}
+              <input disabled={topicBusy} aria-label="이미지에 넣을 짧은 문구" maxLength={120} value={imageText}
                 placeholder="예: 오늘도 나답게" onChange={e => setImageText(e.target.value)}/>
             </label>}
             <div className="core-tags">
               {["여행", "일상", "판타지", "도시", "자연"].map((x) => (
                 <button
                   key={x}
-                  onClick={() => setPrompt((p) => `${p}${p ? ", " : ""}${x}`)}
+                  disabled={topicBusy} onClick={() => setPrompt((p) => `${p}${p ? ", " : ""}${x}`)}
                 >
                   {x}
                 </button>
               ))}
             </div>
           </Panel>
-          <Panel title="스타일 선택">
+          <Panel title="스타일 선택" tools={<button type="button" disabled={preparing} onClick={() => {
+            const choices = styles.filter(s => s !== style);
+            setStyle(choices[Math.floor(Math.random() * choices.length)]);
+          }}>스타일 무작위</button>}>
             <div className="core-style-options">
               {styles.map((s, index) => {
                 const Icon = [Box, Palette, Camera, Paintbrush, Brush, Pencil][
@@ -186,6 +220,9 @@ export default function ImageStudio({
             <details><summary>참조 이미지 사용 · 선택</summary>
               <ActionButton c={c} id="creation_draft" context={context} disabled={!prompt.trim() || preparing}>참조 이미지 첨부</ActionButton>
             </details>
+            {drafts.some(x=>x.status!=='success') && <details><summary>완료되지 않은 작업</summary>
+              {drafts.filter(x=>x.status!=='success').map(x=><button type="button" key={x.id} onClick={()=>choose(x)}>{x.title} · {x.status}</button>)}
+            </details>}
           </Panel>
         </div>
         <Panel
@@ -194,10 +231,10 @@ export default function ImageStudio({
           tools={selected && <State value={selected.status} />}
         >
           {selected?.status === "success" && safeMedia(selected.mediaUrl) ?
-            <button type="button" className="image-result-enlarge" aria-label="생성 이미지 크게 보기" onClick={() => setPreview(selected)}>
-              <Media url={selected.mediaUrl} kind="image" label="실제 생성 결과"/>
-              <span>크게 보기</span>
-            </button> : <Empty>{newMode ? "만들고 싶은 이미지를 입력하고 이미지 만들기를 누르세요." : "생성된 이미지가 없습니다."}</Empty>}
+            <div className="image-result-stage"><button type="button" className="image-result-photo" aria-label="생성 이미지 크게 보기" onClick={() => setPreview(selected)}>
+              <img src={safeMedia(selected.mediaUrl)!} alt="실제 생성 결과" />
+            </button><div className="image-result-tools"><button type="button" onClick={()=>setPreview(selected)}>크게 보기</button>
+              </div></div> : <Empty>{newMode ? "만들고 싶은 이미지를 입력하고 이미지 만들기를 누르세요." : "생성된 이미지가 없습니다."}</Empty>}
           <div className="core-actions">
             {selected && (
               <>
@@ -233,12 +270,18 @@ export default function ImageStudio({
                 다운로드
               </a>
             )}
+            {selected?.status === 'success' && safeMedia(selected.mediaUrl) && <button type="button" onClick={()=>setVideoOpen(v=>!v)}>
+              {videoOpen?'영상 제작 닫기':'이 이미지로 영상 만들기'}
+            </button>}
           </div>
+          {selected?.status==='success' && <ImageMotionPanel key={selected.id} c={c} draftId={selected.id} topic={selected.displayRequest || selected.title} expanded={videoOpen}/>}
           {selected && (
             <div className="core-saved-selection">
               <strong>{selected.title}</strong>
-              <p><span>제작 의도 · </span>{selected.displayDescription}</p>
-              <details><summary>입력한 내용</summary><p>{selected.displayRequest}</p></details>
+              {(selected.displayRequest !== selected.title || selected.displayStyle) && <details><summary>제작 내용 보기</summary>
+                {selected.displayRequest !== selected.title && <p>{selected.displayRequest}</p>}
+                {selected.displayStyle && <small>스타일 · {selected.displayStyle}</small>}
+              </details>}
               <small>
                 {selected.selection?.model} · {selected.selection?.size} ·{" "}
                 {selected.selection?.quality}
@@ -250,26 +293,6 @@ export default function ImageStudio({
                 ? "기존 생성 결과·실패·결과 불명 기록은 보존됩니다. 자동 재요청하지 않습니다."
                 : "이미지 요금은 모델·크기·품질·사용량에 따라 달라집니다. 비용 확인 전에는 생성하지 않습니다."}
           </p>
-        </Panel>
-        <Panel title="생성 이력" className="core-image-history">
-          {!drafts.length && <Empty>아직 저장한 생성 이력이 없습니다.</Empty>}
-          <div className="core-history-grid">
-            {drafts.map((x) => (
-              <button
-                key={x.id}
-                aria-pressed={selected?.id === x.id}
-                onClick={() => choose(x)}
-              >
-                {x.status === "success" && safeMedia(x.mediaUrl) ? (
-                  <Media url={x.mediaUrl} kind="image" />
-                ) : (
-                  <Empty>저장 초안 · 결과 없음</Empty>
-                )}
-                <strong>{x.title}</strong>
-                <State value={x.status} />
-              </button>
-            ))}
-          </div>
         </Panel>
       </div>
       {preview && <ImageResultPreview item={preview} onClose={() => setPreview(null)}/>}

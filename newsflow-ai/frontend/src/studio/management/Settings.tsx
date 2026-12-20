@@ -1,3 +1,4 @@
+import TikTokDirect from "./TikTokDirect";
 import YouTubeAccounts from "./YouTubeAccounts";
 import MetaAccounts from './MetaAccounts';
 import { useState } from "react";
@@ -39,7 +40,10 @@ export default function Settings({
     [modelTab, setModelTab] = useState("text"),
     [startup, setStartup] = useState<any>(null),
     [loading, setLoading] = useState(false);
-  const [accountPlatform,setAccountPlatform]=useState("instagram");
+  const [accountPlatform,setAccountPlatform]=useState(() => {
+    const target = new URLSearchParams(window.location.search).get("platform");
+    return target === "youtube" || target === "facebook" || target === "tiktok" ? target : "instagram";
+  });
   const [metaAccountData,setMetaAccountData]=useState<any>(null);
   const [dataDestination,setDataDestination]=useState("");
   const [dataMoving,setDataMoving]=useState(false);
@@ -187,14 +191,8 @@ export default function Settings({
               <YouTubeAccounts csrf={c.view?.csrfToken ?? ""} enabled={!!c.view?.commandsAvailable} />
             )}
             {accountPlatform === "tiktok" && (
-              <Panel title="TikTok 계정 설정">
-                <p>TikTok 직접 연결·게시 기능은 아직 지원하지 않습니다. 다른 플랫폼의 토큰을 등록하지 마세요.</p>
-              </Panel>
+              <TikTokDirect project="" caption="" csrf={c.view?.csrfToken??""}/>
             )}
-            <p className="mg-muted">
-              게시할 플랫폼의 계정을 연결하세요. 연결만으로 콘텐츠가 게시되지는 않습니다.
-              실제로 연결되지 않은 계정을 연결 완료로 표시하지 않습니다.
-            </p>
           </Panel>
         )}
         {show("windows") && (

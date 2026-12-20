@@ -3,7 +3,7 @@ import json
 import shutil
 from pathlib import Path
 from .lifecycle import Blocked, ordinary_absolute
-from .bundle_assembly import digest, program_records, create_zip
+from .bundle_assembly import controller_files, digest, program_records, create_zip, verify_caption_tools
 from .zip_update import FileRecord, _zip_members
 
 CONTROLLERS = ('windows_live.py','contract_entry.py','local_work.py','operation.py','portable.py','zip_update.py')
@@ -66,7 +66,9 @@ def refresh(installed, project, output, source_sha):
         if not source.is_file() or source.stat().st_size!=row['bytes'] or digest(source)!=row['sha256']:
             raise Blocked('accepted-program-file-changed')
         target=root/name;target.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(source,target)
-    for name in CONTROLLERS:
+    if (root / 'app/product/newsflow/character/studio_speech_review.py').is_file():
+        verify_caption_tools(root / 'tools')
+    for name in controller_files(project, CONTROLLERS):
         shutil.copyfile(project/'tools/bat_distribution'/name,root/'app/controller/bat_distribution'/name)
     for name in ('Start_NewsFlowAI.bat','Stop_NewsFlowAI.bat','Update_NewsFlowAI.bat'):
         shutil.copyfile(project/'tools/bat_distribution/templates'/name,root/name)

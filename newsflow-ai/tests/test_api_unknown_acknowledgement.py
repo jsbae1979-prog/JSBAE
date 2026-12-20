@@ -91,7 +91,7 @@ def test_ack_preserves_original_amount_failure_usage_and_settings_and_survives_r
     assert status["ready"] and status["usage"]["unknown"] == 1
     assert status["usage"]["held_usd"] == "9.165" and status["usage"]["vendor_billing"] == "NOT VERIFIED"
     assert status["acknowledged_unknown_analyses"] == 1
-    assert reserve(restarted, store, "new:analysis").reserved_usd == Decimal('0.255000')
+    assert reserve(restarted, store, "new:analysis").reserved_usd == record.reserved_usd
     with pytest.raises(APISettingsError, match="이미 기록된 요청"):
         reserve(restarted, store, "old:analysis")
 

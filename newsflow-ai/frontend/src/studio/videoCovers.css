@@ -1,0 +1,12 @@
+.nf-covers{display:block;width:100%;max-width:310px;margin:10px auto;padding:10px;background:#071c30;border:1px solid #214865;border-radius:10px;box-sizing:border-box;color:#eef8ff;text-align:left;grid-column:1/-1}
+.nf-covers header{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:4px;min-height:0;padding:0;margin:0;background:none;border:0;position:static}
+.nf-covers strong{font-size:13px}.nf-covers header small{font-size:11px;color:#9fc2d7}
+.nf-covers .nf-pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-top:9px;text-align:center}
+.nf-covers .nf-pair button{width:100%;height:auto;display:grid;place-items:center;gap:4px;padding:4px 3px 5px;background:#051322;color:#e0efff;border:1px solid #32516a;border-radius:8px;font-size:11px;line-height:1.3;white-space:normal;cursor:pointer;box-sizing:border-box}
+.nf-covers .nf-pair button[aria-pressed=true]{border-color:#35e5d0;background:#0a343e;color:#65ffdf;box-shadow:inset 0 0 0 1px #35e5d0}
+.nf-covers .nf-pair button:hover{border-color:#88ebff}.nf-covers .nf-pair button:focus-visible{outline:2px solid #ffc963}
+.nf-covers .nf-pair button img{width:100%;height:clamp(96px,15vh,156px);object-fit:contain;display:block;border-radius:4px;max-width:100%;position:static}
+.nf-covers .nf-pair a{display:inline-block;width:auto;margin:4px 0 0;padding:3px;color:#b9d9f4;text-decoration:none;font-size:11px;background:none;border:0;min-height:0;height:auto}
+.nf-covers .nf-pair a:hover{text-decoration:underline}
+.nf-covers [role=alert]{font-size:12px;color:#ffbc79}.nf-covers [role=alert] button{font-size:12px}
+.nf-cover-column{min-width:0}.nf-cover-column>small{display:block;font-size:11px;color:#b4cce2;line-height:1.5;text-align:center}.nf-covers .nf-pair button:disabled{opacity:.7}.nf-covers:only-child{align-self:start}

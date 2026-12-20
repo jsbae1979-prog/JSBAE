@@ -50,6 +50,21 @@ def png():
     out=BytesIO();Image.new('RGB',(512,512),'teal').save(out,'PNG');return out.getvalue()
 
 
+@pytest.mark.parametrize('provider,model',[('claude_api','claude-sonnet-4-6'),('openai','gpt-4.1-mini')])
+def test_spatial_preflight_wire_schema_and_review_frames(provider,model,monkeypatch):
+    from unittest.mock import Mock
+    from newsflow.character import authoring
+    from newsflow.trend.scene_inspection import SpatialContinuationReview
+    from newsflow.intelligence.provider import Options
+    derivative = Mock(wraps=authoring.image_derivative)
+    monkeypatch.setattr(authoring,'image_derivative',derivative)
+    body = authoring.request_body('Check the final frame.',{},SpatialContinuationReview,
+                                  Options(model=model),provider,png())
+    schema = (body['output_config'] if provider=='claude_api' else body['text'])['format']['schema']
+    assert {'route','final_frame','motion_link'} <= set(schema['required'])
+    assert derivative.call_args.kwargs['reference_sheet'] is True
+
+
 def build(provider,answer):
     budget=Budget();adapter=Adapter(provider,answer)
     return AuthoringAI({provider:Store()},budget,{provider:adapter}),adapter,budget
@@ -174,7 +189,8 @@ def test_local_preflight_failures_are_proven_not_dispatched(failure):
             provider='claude_api',request_id='preflight',consent=True)
     assert not adapter.bodies and not budget.reservations
     assert service.last_reserved_usd=='0' and not service.response_received
-    assert service.last_failure=={'stage':'preflight','response_received':False,'dispatched':False}
+    reason = 'authentication_required' if failure == 'missing_key' else 'request_shape'
+    assert service.last_failure=={'stage':'preflight','response_received':False,'dispatched':False,'reason':reason}
 
 
 @pytest.mark.parametrize('first_timeout', [False, True])

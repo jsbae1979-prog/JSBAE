@@ -9,7 +9,7 @@ from pathlib import Path
 import hashlib,re
 from filelock import FileLock,Timeout
 from sqlalchemy import select
-from newsflow.db.models import WorkspaceRemoval,RenderJob,PublishDraft,ImagePost,ImagePostDelivery,IntelligenceRun,AppSetting
+from newsflow.db.models import WorkspaceRemoval,RenderJob,PublishDraft,PublishJob,PublishEvidence,PublishSchedule,ImagePost,ImagePostDelivery,IntelligenceRun,AppSetting
 from newsflow.distribution.windows_profile import unlinked
 from .library_visibility import LibraryVisibility,LibraryVisibilityError,parse_items,ACTIVE
 
@@ -60,24 +60,70 @@ class LibraryPurge:
         if expected is not None and value!=expected:raise PurgeError('integrity')
         return {'path':rel,'sha256':value,'bytes':p.stat().st_size}
 
+    def _check_news_publications(self,session,identifier):
+        # Production automatically creates unvalidated drafts, even if no one posts.
+        drafts=list(session.scalars(select(PublishDraft).where(PublishDraft.render_job_id==identifier)))
+        for draft in drafts:
+            if draft.state not in {'blocked','unvalidated'}:raise PurgeError('linked')
+            if session.scalar(select(PublishJob.id).where(PublishJob.draft_id==draft.id)) is not None:raise PurgeError('linked')
+            if session.scalar(select(PublishSchedule.id).join(PublishEvidence,PublishSchedule.cohort_id==PublishEvidence.id)
+                              .where(PublishEvidence.draft_id==draft.id)) is not None:raise PurgeError('linked')
+
     def _news(self,session,identifier):
         row=session.get(RenderJob,identifier)
         if row is None:raise PurgeError('missing')
         if row.status in ACTIVE:raise PurgeError('busy')
-        if session.scalar(select(PublishDraft.id).where(PublishDraft.render_job_id==identifier)) is not None:raise PurgeError('linked')
+        self._check_news_publications(session,identifier)
+        if session.scalar(select(RenderJob.id).where(RenderJob.output_name==row.output_name,RenderJob.id!=identifier)) is not None:raise PurgeError('shared')
         if not re.fullmatch(r'video-[a-f0-9]{32}\.mp4',row.output_name):raise PurgeError('path')
+        # Remove only derived JPGs owned by the same render, never another movie's covers.
+        posters=unlinked(self.state.video.outputs/'covers'/Path(row.output_name).stem)
+        extras=[self._file(p,p.stem[6:]) for p in posters.glob("cover-*.jpg")
+                if re.fullmatch(r"cover-[a-f0-9]{64}\.jpg",p.name)]
         old=session.get(WorkspaceRemoval,f'video:{identifier}')
         if old:
             detail=old.detail
             if detail.get('state') not in {'trashed',*PERMANENT}:raise PurgeError('busy')
             if detail.get('output_name')!=row.output_name:raise PurgeError('path')
-            return [self._file(self.state.video.root/'trash/videos'/row.output_name,detail.get('sha256'))]
-        return [self._file(self.state.video.outputs/row.output_name)]
+            return [self._file(self.state.video.root/'trash/videos'/row.output_name,detail.get('sha256'))]+extras
+        return [self._file(self.state.video.outputs/row.output_name)]+extras
+
+    def _feed_candidates(self,session,identifier):
+        """Only files recorded for this batch/rank; shared assets are retained."""
+        import json
+        _,batch,rank=identifier.split(':'); batch,rank=int(batch),int(rank)
+        row=session.get(IntelligenceRun,batch)
+        if not row or row.kind!='feed_top3_batch':raise PurgeError('missing')
+        item=next((x for x in row.result.get('items',[]) if x.get('rank')==rank),None)
+        if not item:raise PurgeError('missing')
+        if item.get('status') in ACTIVE:raise PurgeError('busy')
+        root=self.state.top_three_feeds.root
+        result=[]
+        def add(entry,folder,pattern):
+            if not isinstance(entry,dict):return
+            name,sha=entry.get('filename'),entry.get('sha256')
+            if name is None and sha is None:return
+            if not isinstance(name,str) or not re.fullmatch(pattern,name) or not re.fullmatch(r'[a-f0-9]{64}',str(sha)):
+                raise PurgeError('path')
+            result.append((folder/name,sha))
+        for version in [item,*item.get('history',[]),*item.get('title_history',[])]:
+            add(version,root,rf'feed-{batch}-{rank}-[0-9]+(?:-title-[0-9]+)?\.jpg')
+        key=f'feed-design:{batch}:{rank}'
+        saved=session.get(AppSetting,key)
+        if saved:
+            try: design=json.loads(saved.value)
+            except (TypeError,ValueError):raise PurgeError('integrity') from None
+            for entry in [*design.get('assets',[]),*design.get('versions',[])]:
+                add(entry,root/'designs',r'[a-f0-9]{32}\.(?:png|jpg)')
+                if isinstance(entry,dict):add(entry.get('background'),root/'designs',r'[a-f0-9]{32}\.(?:png|jpg)')
+        # Another saved design may refer to an asset. Do not remove it underneath that design.
+        other=[r.value for r in session.scalars(select(AppSetting).where(AppSetting.key.like('feed-design:%'),AppSetting.key!=key))]
+        return [(path,sha) for path,sha in result if not any(path.name in value for value in other if isinstance(value,str))]
 
     def _plan(self,session,item,row):
         # Feed backgrounds/versions may be shared by edits and review copies.
-        if item.startswith('feed:'):raise PurgeError('linked')
         detail=row.detail if isinstance(row.detail,dict) else {}
+        if detail.get('state')=='purged':return []
         if not item.startswith('archive:'):
             try:self.visibility._item(session,item,removing=True)
             except LibraryVisibilityError as e:raise PurgeError(str(e)) from None
@@ -90,17 +136,16 @@ class LibraryPurge:
                 if not self._owned(session,item,p):raise PurgeError('path')
                 if p.exists() and (not p.is_file() or p.stat().st_nlink!=1 or digest(p)!=f['sha256']):raise PurgeError('integrity')
             return files
-        if detail.get('state')=='purged':return []
         if item.startswith('archive:'):
             key=item.removeprefix('archive:')
             return self._news(session,int(key.split(':')[1])) if key.startswith('video:') else []
-        try:self.visibility._item(session,item,removing=True)
-        except LibraryVisibilityError as e:raise PurgeError(str(e)) from None
         kind,value=item.split(':',1)
+        if kind=='feed':return [self._file(path,sha) for path,sha in self._feed_candidates(session,item)]
         if kind=='news':return self._news(session,int(value))
         if kind=='character':
             job=self.state.character.read(value)
-            if 'unknown' in job['state'] or any('unknown' in str(s.get('state','')) for s in job.get('scenes',[])):raise PurgeError('unknown')
+            # Unknown provider outcomes keep their job/usage records. The user
+            # may still remove local media once no scene is actively running.
             folder=unlinked(self.state.character.folder(value));files=[]
             for path in folder.rglob('*'):
                 unlinked(path)
@@ -128,18 +173,24 @@ class LibraryPurge:
         return files
 
     def _owned(self,session,item,path):
-        if item.startswith('feed:'):return False
+        if item.startswith('feed:'):
+            return any(path==candidate for candidate,_ in self._feed_candidates(session,item))
         if item.startswith('archive:activity:'):return False
         if item.startswith('archive:video:'):item='news:'+item.split(':')[-1]
         kind,value=item.split(':',1)
         if kind=='character':
             job=self.state.character.read(value)
-            if 'unknown' in job['state'] or any('unknown' in str(s.get('state','')) for s in job.get('scenes',[])):raise PurgeError('unknown')
+            if job['state'] in ACTIVE or any(s.get('state') in ACTIVE for s in job.get('scenes',[])):
+                raise PurgeError('busy')
             return path.is_relative_to(self.state.character.folder(value))
         if kind=='news':
             row=session.get(RenderJob,int(value))
             if not row or row.status in ACTIVE:raise PurgeError('busy')
-            if session.scalar(select(PublishDraft.id).where(PublishDraft.render_job_id==row.id)) is not None:raise PurgeError('linked')
+            self._check_news_publications(session,row.id)
+            if (re.fullmatch(r"video-[a-f0-9]{32}\.mp4",row.output_name) and
+                    path.parent==self.state.video.outputs/'covers'/Path(row.output_name).stem and
+                    re.fullmatch(r"cover-[a-f0-9]{64}\.jpg",path.name)):
+                return True
             return path in {self.state.video.outputs/row.output_name,self.state.video.root/'trash/videos'/row.output_name}
         if kind=='post':
             row=session.get(ImagePost,int(value))
@@ -167,6 +218,7 @@ class LibraryPurge:
             with ExitStack() as stack:
                 stack.enter_context(FileLock(str(self.root/'library-purge.lock')).acquire(timeout=0))
                 stack.enter_context(FileLock(str(self.state.video.root/'workspace-cleanup.lock')).acquire(timeout=0))
+                if any(i.startswith('feed:') for i in items):stack.enter_context(self.state.top_three_feeds.lock.acquire(timeout=0))
                 if any(i.startswith('character:') for i in items):stack.enter_context(self.state.character.lock())
                 plans={}
                 with self.state.sessions.begin() as session:
@@ -188,7 +240,15 @@ class LibraryPurge:
                     # All items validate before any tombstone or file is changed.
                     for item,key in keys.items():
                         row=session.get(WorkspaceRemoval,key)
-                        if row.detail.get('state')!='purged':row.detail={**row.detail,'state':'purging','purgeFiles':plans[item]}
+                        if row.detail.get('state')=='purged':continue
+                        if item.startswith(('news:', 'archive:video:')):
+                            render_id = int(item.split(':')[-1])
+                            self._check_news_publications(session, render_id)
+                            for draft in session.scalars(select(PublishDraft).where(
+                                    PublishDraft.render_job_id == render_id, PublishDraft.state == 'unvalidated')):
+                                draft.state = 'blocked'
+                                draft.revision += 1
+                        row.detail={**row.detail,'state':'purging','purgeFiles':plans[item]}
                 try:
                     files={f['path']:f for rows in plans.values() for f in rows}
                     for rel,f in files.items():
@@ -204,7 +264,9 @@ class LibraryPurge:
                     raise PurgeError('failed') from None
                 with self.state.sessions.begin() as session:
                     for item,key in keys.items():
-                        row=session.get(WorkspaceRemoval,key);row.detail={**row.detail,'state':'purged','purgeFiles':plans[item]}
+                        row=session.get(WorkspaceRemoval,key)
+                        if row.detail.get('state')=='purged':continue
+                        row.detail={**row.detail,'state':'purged','purgeFiles':plans[item]}
                         aliases=[]
                         if item.startswith('news:'):aliases=['video:'+item.split(':')[1]]
                         if item.startswith('archive:video:'):aliases=['library:news:'+item.split(':')[-1]]

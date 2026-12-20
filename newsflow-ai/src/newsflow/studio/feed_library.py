@@ -39,5 +39,5 @@ def images(feeds, *, publishable_only=False):
                 'updatedAt':row.created_at.isoformat(),'mediaUrl':media,'thumbnailUrl':media,
                 'href':f'/studio/images?mode=top3&batch_id={row.id}&rank={rank}',
                 'sourceLabel':f'뉴스 이미지 · 작업 #{row.id} · TOP {rank}'+(f' · 편집 버전 {version}' if version else ''),
-                'reviewStatus':'review_required','feedBatchId':row.id,'feedRank':rank,'designVersion':version,'purgeable':False})
+                'reviewStatus':'review_required','feedBatchId':row.id,'feedRank':rank,'designVersion':version,'purgeable':True})
     return result

@@ -229,6 +229,7 @@ SCRIPT_INSTRUCTION = (
     'No dialogue, no voices, no music or lip movement for speech anywhere. Do not put these directions in positive fields. '
     'Korean hook_caption and end_caption <=20 characters; captions label situations, never speech. '
     'Upload has Korean title <=60 characters, description <=200 characters and 3-6 hashtags. '
+    'Every hashtag in the hashtags array MUST start with #, with no spaces or punctuation inside. '
     'Avoid recent joke structures. No real people, brands, copyrighted characters, violence or insults. Not aimed at children.'
 )
 
@@ -262,10 +263,10 @@ def script_instruction(story_format=None, continuity_policy=None):
     if story_format['loop_ending']:
         text = text.replace(_FINAL_HOLD, _LOOP_ENDING)
     extra = (_HOOK_FIRST if story_format['hook_first'] else '') + (_SHORT_SCENES if story_format['short_scenes'] else '')
-    if story_format is not LEGACY_STORY_FORMAT and continuity_policy != 'single_incident_v2':
+    if story_format is not LEGACY_STORY_FORMAT and continuity_policy not in {'single_incident_v2', 'single_incident_v3'}:
         extra += ('Supporting cast: when input.character.supporting_cast members appear, write their exact id '
                   '(for example team_lead) in that scene action. ')
-    if continuity_policy == 'single_incident_v2':
+    if continuity_policy in {'single_incident_v2', 'single_incident_v3'}:
         from .scene_continuity import STORY_DIRECTION
         text = text.replace('Build setup and chaos with fast speed and energetic camera; let the signature reaction breathe. ',
                             'Let visible actions and expressions build the contrast; keep movement readable. ')
@@ -273,6 +274,9 @@ def script_instruction(story_format=None, continuity_policy=None):
         extra = extra.replace(_SHORT_SCENES, _SHORT_SCENES.replace('Quick cuts:', 'Short continuous beats:').replace(
             'Do not invent coworkers or extra characters absent from input.character.supporting_cast. ', ''))
         extra += STORY_DIRECTION
+        if continuity_policy == 'single_incident_v3':
+            from .scene_continuity import CINEMATIC_DIRECTION
+            extra += CINEMATIC_DIRECTION
     return text + (' ' + extra.strip() if extra else '')
 
 
@@ -291,7 +295,7 @@ def script_input(profile, topic, target_seconds, model, native_sound, recent_top
                 and isinstance(row.get('appearance'), str)]
         if cast:
             character['supporting_cast'] = cast
-    if continuity_policy == 'single_incident_v2':
+    if continuity_policy in {'single_incident_v2', 'single_incident_v3'}:
         # v1 product scope: one protagonist; keep the stored full profile intact.
         character.pop('supporting_cast', None)
     return {'character': character, 'topic': topic, 'target_seconds': target_seconds,
@@ -321,7 +325,11 @@ def scene_prompt(character, scene, native_sound, role='', story_format=None):
     parts = [character['style_lock'], character['appearance'], *supporting, ROLE_DIRECTIONS.get(role,''), scene.action,
              f'Camera: {scene.camera}.', 'Exaggerated comedic expressions and body language.',
              'No dialogue, no voices, no music, no text on screen.']
-    if native_sound:
+    if native_sound and character.get('audible_reactions'):
+        from .reaction_audio import REACTION_CUE
+        parts[-1] = 'No dialogue, narration, music or on-screen text. ' + REACTION_CUE
+        parts.append(f'Action sounds: {scene.sound or "environmental ambience"}.')
+    elif native_sound:
         parts.append(f'Ambient sound effects only: {scene.sound or 'environmental ambience'}. No dialogue, no voices, no music.')
     else:parts.append('Silent video.')
     text = ' '.join(parts)
@@ -339,9 +347,9 @@ def scene_role(index, count, story_format=None):
 
 
 def prompts(story, settings, character, story_format=None, continuity_policy=None):
-    if continuity_policy == 'single_incident_v2':
+    if continuity_policy in {'single_incident_v2', 'single_incident_v3'}:
         from .scene_continuity import connected_prompts
-        return connected_prompts(story, settings, character, story_format)
+        return connected_prompts(story, settings, character, story_format, cinematic=continuity_policy == 'single_incident_v3')
     count = len(story.scenes)
     rows = [{'position': s.no, 'seconds': s.seconds,
              'continuity': s.continuity, 'from': s.from_scene,

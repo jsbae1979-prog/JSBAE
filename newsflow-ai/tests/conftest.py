@@ -12,6 +12,19 @@ from newsflow.news.rss_adapter import FakeRSSAdapter
 pytest_plugins = ("oauth_protocol_fixtures",)
 
 
+@pytest.fixture(scope="session", autouse=True)
+def studio_test_bundle():
+    """Use one built Studio bundle for both normal and editorial browser tests."""
+    from newsflow.studio import resources
+    configured = os.environ.get("EDITORIAL_TEST_DIST")
+    bundle = Path(configured).resolve() if configured else resources.studio_dist_root()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("EDITORIAL_TEST_DIST", str(bundle))
+        if configured:
+            patch.setattr(resources, "studio_dist_root", lambda: bundle)
+        yield
+
+
 @pytest.fixture(autouse=True)
 def legacy_character_story_format(request, monkeypatch):
     """Existing character fixtures encode the pre-format story rules.

@@ -84,6 +84,9 @@ def prompts(story,settings,character=None):
         # narration remains readable on old saved records, but is never spoken.
         audio=(f'Ambient sound effects only: {s.sfx}. No dialogue, no voices, no music. '
                if settings['sound']=='on' else 'Silent video. No dialogue, no voices, no music. ')
+        if settings['sound']=='on' and character.get('audible_reactions'):
+            from .reaction_audio import REACTION_CUE
+            audio=f'Ambient sound effects: {s.sfx}. No dialogue, narration or music. {REACTION_CUE}'
         text=compose_prompt(settings['style'],
                             f'{ROLE_DIRECTIONS[s.role]} '
                             f'Act out the situation through visible actions, reactions and expressions. {s.action} '

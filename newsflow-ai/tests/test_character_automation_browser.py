@@ -13,6 +13,36 @@ from newsflow.character.kling import DEFAULTS, O3
 CAPTURE_DIR = Path(os.environ["NEWSFLOW_CHARACTER_CAPTURE_DIR"]).resolve() if os.environ.get("NEWSFLOW_CHARACTER_CAPTURE_DIR") else None
 
 
+def test_default_studio_modes_and_cast_are_local_until_prepare(app, browser):
+    with local_server(app) as origin:
+        context = browser.new_context(viewport={"width": 1366, "height": 900})
+        context.route("**/*", lambda route: route.continue_() if route.request.url.startswith(origin + "/") else route.abort())
+        page = context.new_page()
+        writes = []
+        page.on("request", lambda req: writes.append(req.url) if req.method == "POST" else None)
+        page.goto(origin + "/studio/characters")
+        expect(page.get_by_role("radio", name="AI 자율 연출", exact=True)).to_be_checked()
+        expect(page.get_by_role("button", name="출연 캐릭터 자동 캐스팅", exact=True)).to_be_visible()
+        prepare = page.get_by_role("button", name="제작 준비", exact=True)
+        expect(prepare).to_be_disabled()
+        page.get_by_placeholder("누가 어떤 일을 겪는지 들려주세요.").fill("우산이 바람을 타고 달아납니다.")
+        for mode in ("스토리보드 연출", "정밀 연출", "AI 자율 연출"):
+            choice = page.get_by_role("radio", name=mode, exact=True)
+            choice.press("Space")
+            expect(choice).to_be_checked()
+        speech = page.get_by_role("combobox", name="캐릭터 대사", exact=True)
+        speech.select_option("off")
+        expect(speech).to_have_value("off")
+        expect(prepare).to_be_enabled()
+        assert not writes
+        context.close()
+
+
+def open_episode_editor(page, origin):
+    # The job_id route hosts the archived episode editor.
+    page.goto(origin + "/studio/characters?job_id=new")
+
+
 def test_registered_profiles_openai_script_editor_and_responsive_layout(app,browser,tmp_path):
     state=app.state
     class Key:
@@ -28,10 +58,12 @@ def test_registered_profiles_openai_script_editor_and_responsive_layout(app,brow
     with local_server(app) as origin:
         context=browser.new_context(viewport={'width':1920,'height':1080})
         context.route('**/*',lambda route:route.continue_() if route.request.url.startswith(origin+'/') else route.abort())
-        context.route('**/api/studio/characters/*/story-review',lambda route:route.fulfill(
+        context.route('**/api/studio/characters/*/story-cost',lambda route:route.fulfill(
+            json={'ready':True,'token':'c'*64,'estimated_max_usd':'0.12'}))
+        context.route('**/api/studio/characters/*/story-review?cost_confirmation=true',lambda route:route.fulfill(
             json={'ready':True,'review':{'token':'','count':0,'held_usd':'0'}}))
         page=context.new_page();errors=[];page.on('pageerror',lambda error:errors.append(str(error)))
-        page.goto(origin+'/studio/characters')
+        open_episode_editor(page,origin)
         page.get_by_role('button',name='내 캐릭터',exact=True).click()
         picker=page.get_by_label('저장된 캐릭터',exact=True)
         expect(picker).to_be_visible()
@@ -41,6 +73,12 @@ def test_registered_profiles_openai_script_editor_and_responsive_layout(app,brow
         page.get_by_label('스토리 주제',exact=True).fill('정원의 아침')
         expect(page.get_by_role('button',name='스토리 자동 생성하기')).to_be_enabled()
         page.get_by_role('button',name='스토리 자동 생성하기').click()
+        cost=page.get_by_role('dialog',name='스토리 비용 확인',exact=True)
+        confirm=cost.get_by_role('button',name='이번 새 스토리 요청',exact=True)
+        expect(confirm).to_be_disabled()
+        assert not state.character_authoring.calls
+        cost.get_by_role('checkbox').check()
+        confirm.click()
         expect(page.get_by_role('heading',name='한글 스토리 · 합성 펭귄의 정원',exact=True)).to_be_visible(timeout=20000)
         expect(page.get_by_label('스토리 주제',exact=True)).to_have_value('정원의 아침')
         # Existing stories may be regenerated only after a separate explicit confirmation.
@@ -98,7 +136,7 @@ def test_pending_topic_response_cannot_switch_character_or_start_another_request
     with local_server(app) as origin:
         context=browser.new_context()
         context.route('**/*',lambda route:route.continue_() if route.request.url.startswith(origin+'/') else route.abort())
-        page=context.new_page();page.goto(origin+'/studio/characters')
+        page=context.new_page();open_episode_editor(page,origin)
         page.get_by_role('button',name='내 캐릭터',exact=True).click()
         picker=page.get_by_label('저장된 캐릭터',exact=True);picker.select_option('profile:'+first['id'])
         page.get_by_text('주제 자동 생성·기록',exact=True).click()
@@ -127,7 +165,7 @@ def test_character_registration_modal_keyboard_responsive_and_explicit_save(app,
         context=browser.new_context(viewport={'width':1366,'height':768})
         context.route('**/*',lambda route:route.continue_() if route.request.url.startswith(origin+'/') else route.abort())
         page=context.new_page();page.on('request',lambda r:calls.append(r.url) if r.method=='POST' else None)
-        page.goto(origin+'/studio/characters')
+        open_episode_editor(page,origin)
         expect(page.get_by_label('저장된 캐릭터',exact=True)).to_have_count(0)
         page.get_by_label('캐릭터 참조 이미지 업로드',exact=True).set_input_files({'name':'synthetic.png','mimeType':'image/png','buffer':image()})
         trigger=page.get_by_role('button',name='새 캐릭터 등록',exact=True)
@@ -183,7 +221,7 @@ def test_saved_image_is_not_profile_until_registered_and_profile_edit_is_local(a
     with local_server(app) as origin:
         context=browser.new_context(viewport={'width':1366,'height':768})
         context.route('**/*',lambda route:route.continue_() if route.request.url.startswith(origin+'/') else route.abort())
-        page=context.new_page();page.goto(origin+'/studio/characters')
+        page=context.new_page();open_episode_editor(page,origin)
         page.get_by_role('button',name='내 캐릭터',exact=True).click()
         picker=page.get_by_label('저장된 캐릭터',exact=True)
         assert picker.locator('optgroup').count()==2
@@ -226,15 +264,14 @@ def test_analysis_failure_is_visible_in_modal_footer_and_preserves_draft(app,bro
         context=browser.new_context(viewport={'width':1366,'height':768})
         context.route('**/*',lambda route:route.continue_() if route.request.url.startswith(origin+'/') else route.abort())
         context.route('**/api/studio/characters/profiles/analyze',fail_analysis)
-        page=context.new_page();page.goto(origin+'/studio/characters')
+        page=context.new_page();open_episode_editor(page,origin)
         page.get_by_label('캐릭터 참조 이미지 업로드',exact=True).set_input_files({'name':'synthetic.png','mimeType':'image/png','buffer':image()})
         page.get_by_role('button',name='새 캐릭터 등록',exact=True).click()
         dialog=page.get_by_role('dialog',name='새 캐릭터 등록',exact=True)
         dialog.get_by_role('textbox',name='캐릭터 이름',exact=True).fill('보존할 합성 캐릭터')
         dialog.get_by_role('textbox',name='성격',exact=True).fill('천천히 주변을 살펴보는 성격')
-        dialog.get_by_text('AI로 특징 초안 만들기 · 선택 사항',exact=True).click()
         expect(dialog.get_by_label('선택한 AI에 참조 이미지를 전송하는 유료 분석에 동의합니다.',exact=True)).to_have_count(0)
-        dialog.get_by_role('button',name='이미지로 특징 초안 만들기',exact=True).click()
+        dialog.get_by_role('button',name='AI로 캐릭터 특징 자동 완성',exact=True).click()
         alert=dialog.get_by_role('alert')
         expect(alert).to_have_text('특징 초안을 만들지 못했습니다.'+(' 외형 설명: 글자 수 초과' if failure_kind=='schema' else ''))
         dialog.locator('.character-modal-body').evaluate('(e)=>e.scrollTop=0')
@@ -257,7 +294,7 @@ def test_compact_reference_and_topic_controls_preserve_explicit_actions(app,brow
         context=browser.new_context(viewport={'width':1366,'height':768})
         context.route('**/*',lambda route:route.continue_() if route.request.url.startswith(origin+'/') else route.abort())
         page=context.new_page();posts=[];page.on('request',lambda r:posts.append(r.url) if r.method=='POST' else None)
-        page.goto(origin+'/studio/characters')
+        open_episode_editor(page,origin)
         page.get_by_label('캐릭터 참조 이미지 업로드',exact=True).set_input_files({'name':'synthetic.png','mimeType':'image/png','buffer':image()})
         expect(page.get_by_role('button',name='새 캐릭터 등록',exact=True)).to_be_enabled()
         expect(page.get_by_text('이미지를 선택했습니다. 이름과 특징을 등록하면 주제·스토리에 사용할 수 있습니다.',exact=True)).to_have_count(0)

@@ -10,7 +10,7 @@ const keyFunction = source.slice(source.indexOf("  function storyRequestKey()"),
 const requestFunction = source.slice(source.indexOf("  async function autoStory("), source.indexOf("  async function reuseStoryForVideo()"));
 const postFunction = source.slice(source.indexOf("  async function post("), source.indexOf("  async function changeVisibility("))
   .replace("(url: string, body: FormData)", "(url, body)");
-const supportingFunctions=source.slice(source.indexOf("  function selectStoryDraft("),source.indexOf("  async function confirmStoryReview()"));
+const supportingFunctions=source.slice(source.indexOf("  function selectStoryDraft("),source.indexOf("  async function autoStory("));
 const button = source.slice(source.indexOf('className="kling-character-story-generate"'));
 const disabledExpression = button.match(/disabled=\{([\s\S]*?)\n\s+\}/)[1];
 
@@ -22,7 +22,7 @@ function harness({ failCreate = 0, failStatus, unknownStory = false, failLoad = 
   const context = {
     FormData, URLSearchParams, Error, URL, selectionUnavailable:false,
     window:{location:{href:"http://127.0.0.1:18771/studio/characters"},history:{state:null,replaceState:()=>{}}},
-    preparedStory:{current:null}, setStoryReview:()=>{},setStoryReviewConsent:()=>{},
+    preparedStory:{current:null}, setStoryReview:value=>{context.storyReview=value},setStoryReviewConsent:value=>{context.storyReviewConsent=value},
     setPerOverrides:()=>{}, setId:()=>{},
     topic: "토끼의 새로운 여행", settings: { video_model: "kling-video/o3/image-reference", native_resolution: "std", duration: 30, clip_seconds: 6 },
     per: "10", daily: "20", file: null,
@@ -48,6 +48,7 @@ function harness({ failCreate = 0, failStatus, unknownStory = false, failLoad = 
       return { id: context.job.id, created: true, state: "needs_script" };
     },
     fetch: async (url, options) => {
+      if (url.endsWith("/story-cost")) return {ok:true,json:async()=>({ready:true, token:"c".repeat(64), estimated_max_usd:"0.12"})};
       if (options?.method !== "POST") return {ok:true,json:async()=>({ready:true,review:{token:"",count:0,held_usd:"0"}})};
       storyCalls.push({ url, body: Object.fromEntries(options.body) });
       if (unknownStory) throw Error("synthetic unknown story result");
@@ -63,7 +64,17 @@ function harness({ failCreate = 0, failStatus, unknownStory = false, failLoad = 
     return vm.runInContext(`(${disabledExpression})`, context);
   };
   return { context, posts, storyCalls, key, disabled,
-    run: () => vm.runInContext("autoStory()", context),
+    run: async (force=false) => {
+      const before = storyCalls.length;
+      await vm.runInContext(force ? "autoStory(true)" : "autoStory()", context);
+      assert.equal(storyCalls.length, before);
+      if (context.storyReview) {
+        await vm.runInContext("confirmStoryReview()", context);
+        assert.equal(storyCalls.length, before);
+        context.storyReviewConsent = true;
+        await vm.runInContext("confirmStoryReview()", context);
+      }
+    },
     assertOriginal: () => assert.equal(JSON.stringify(original), originalBytes) };
 }
 
@@ -80,7 +91,7 @@ test("old history and an unrelated error do not disable a new saved-reference to
   assert.notEqual(h.posts[0].body.request_id, "0".repeat(32));
   assert.deepEqual(JSON.parse(h.posts[0].body.studio_settings), h.context.settings);
   assert.deepEqual(h.storyCalls, [{ url: "/api/studio/characters/auto-story", body: {
-    job_id: "d".repeat(32), consent: "true", csrf_token: "synthetic-csrf",
+    job_id: "d".repeat(32), consent: "true", csrf_token: "synthetic-csrf", cost_token: "c".repeat(64), cost_consent: "true",
   } }]);
   h.assertOriginal();
 });
@@ -224,11 +235,11 @@ test("explicit stored-story confirmation makes one fresh request without overwri
   const h=harness(); h.context.knownStory=true;
   h.context.storyRequests[h.key()]="old-request";
   assert.equal(h.disabled(),false);
-  await vm.runInContext("autoStory(true)",h.context);
+  await h.run(true);
   assert.equal(h.posts.length,1); assert.equal(h.storyCalls.length,1); h.assertOriginal();
 });
 test("confirmation cannot override an uncertain unreceived story", async () => {
   const h=harness({unknownStory:true}); await h.run();
-  await vm.runInContext("autoStory(true)",h.context);
+  await h.run(true);
   assert.equal(h.posts.length,1); assert.equal(h.storyCalls.length,1); h.assertOriginal();
 });

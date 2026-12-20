@@ -157,6 +157,8 @@ class Graph:
             return {"id": "9001", "post_id": "101_9001"}
         if values.get("fields") == "status_code":
             return {"status_code": self.status}
+        if values.get("fields") == "id,permalink":
+            return {"id": path, "permalink": "https://www.instagram.com/reel/synthetic_01/"}
         return {"id": path, "is_published": True, "published": True, "status": {"video_status": "ready"}}
 
 
@@ -201,6 +203,13 @@ def test_media_flow_target_token_and_final_confirmation(env, kind, platform):
         assert p.publish(identifier, consent=True)["state"] == "published_unverified"
     assert p.check(identifier)["state"] == "published"
     assert p.list_one(identifier)["publishedAt"]
+    from newsflow.meta.permalinks import receipt_links
+    with p.sessions() as db:
+        links = receipt_links(db, [identifier])
+    if platform == "instagram":
+        assert links[identifier] == "https://www.instagram.com/reel/synthetic_01/"
+    else:
+        assert identifier not in links
     with pytest.raises(MetaError):
         p.send(identifier, consent=True)
     with pytest.raises(MetaError):
@@ -513,6 +522,19 @@ def test_poll_cannot_rewind_concurrent_publication(env):
     assert p.check(identifier)["state"] == "published_unverified"
     with pytest.raises(MetaError):
         p.publish(identifier, consent=True)
+
+
+def test_rejected_reel_reuses_finished_container_without_resending(env):
+    p, _ = publisher(env, "video")
+    identifier = prepare(p, env.ids[0])
+    p._set(identifier, "upload_failed", container_id="901", error_code="rejected")
+    assert p.list_one(identifier)["canRetry"]
+    assert p.send(identifier, consent=True, retry=True)["state"] == "ready"
+    assert [(method, path) for method, path, *_ in p.graph.calls] == [("GET", "901")]
+    p._set(identifier, "unknown", error_code="unknown")
+    with pytest.raises(MetaError):
+        p.send(identifier, consent=True, retry=True)
+    assert len(p.graph.calls) == 1
 
 
 def test_facebook_object_existence_is_not_publication_proof(env):

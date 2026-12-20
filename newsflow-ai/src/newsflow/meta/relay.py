@@ -96,8 +96,9 @@ class MetaBusinessSessions(RelaySessions):
                 raise MetaError("token_app" if direct else "identity")
             object_id(data.get("user_id"))
             try:
-                user_exp = timestamp(data.get("expires_at"))
                 data_exp = timestamp(data.get("data_access_expires_at"))
+                # Even a non-expiring USER token can only be used until data access ends.
+                user_exp = timestamp(data.get("expires_at"), allow_zero=True) or data_exp
             except MetaError:
                 raise MetaError("token_metadata" if direct else "invalid") from None
             if user_exp.timestamp() <= self.clock() + 30:

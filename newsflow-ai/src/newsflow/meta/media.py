@@ -40,11 +40,13 @@ def validate_media(raw, kind):
         raise MetaError("media")
 
 
-def resolve_content(state, identifier):
+def resolve_content(state, identifier, *, required_kind=None):
     from newsflow.publishing.posting_copy import source_for
 
     try:
         source = source_for(state, identifier)  # Finished, visible content only.
+        if required_kind and source["kind"] != required_kind:
+            raise MetaError("media")
         kind, key = identifier.split(":", 1)
         if kind == "feed":
             from newsflow.creation.feed_designs import FeedDesigns
@@ -59,8 +61,11 @@ def resolve_content(state, identifier):
                 path = designs.path(version["filename"], version["sha256"])
             else:
                 path = feeds.path(batch, rank)
+        elif kind == "character-studio":
+            path = state.character_studio.media(key, source["content"]["clip_filename"])
         elif kind == "character":
-            path = state.character.folder(key) / "final.mp4"
+            filename = source["content"].get("clip_filename") if source["kind"] == "image_video" else None
+            path = state.character.folder(key) / (filename or "final.mp4")
         elif kind == "news":
             with state.sessions() as db:
                 path = state.video.output_path(db.get(RenderJob, int(key)).output_name)

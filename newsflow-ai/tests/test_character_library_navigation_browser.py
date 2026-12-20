@@ -47,6 +47,20 @@ def check_selected(page, case):
         '대본 검토' if case['state'] == 'script_review' else '장면 검토')
 
 
+def test_older_work_with_only_a_story_topic_has_a_readable_detail(app,client,saved_episodes):
+    case=saved_episodes[0]
+    job=app.state.character.read(case["id"])
+    job["direct_video"]=True
+    job["script"].pop("plan",None)
+    job["script"]["schema_version"]=4
+    job["script"]["topic"]="극장 복도를 달려간다."
+    job["plan_hash"]=app.state.character.plan_hash(job)
+    app.state.character.save(job)
+    detail=client.get("/character",params={"job_id":case["id"]})
+    assert detail.status_code==200
+    assert job["script"]["topic"] in detail.text and job["script"]["title"] in detail.text
+
+
 def test_each_library_card_opens_its_selected_character_episode(app, browser, saved_episodes, tmp_path):
     originals = {row['id']: app.state.character.read(row['id']) for row in saved_episodes}
     with local_server(app) as origin:
@@ -76,7 +90,8 @@ def test_each_library_card_opens_its_selected_character_episode(app, browser, sa
             page.set_viewport_size({'width': width, 'height': height})
             page.screenshot(path=str(out / f'character-library-selection-{width}x{height}.png'), full_page=True)
         page.goto(origin + '/studio/characters')
-        check_selected(page, saved_episodes[-1])
+        expect(page.get_by_role('heading',name='캐릭터 쇼츠 제작실',exact=True)).to_be_visible()
+        expect(page.get_by_label('줄거리',exact=True)).to_have_value('')
         assert not posts and not errors
         context.close()
     assert originals == {row['id']: app.state.character.read(row['id']) for row in saved_episodes}

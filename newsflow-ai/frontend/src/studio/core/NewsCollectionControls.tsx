@@ -56,7 +56,7 @@ export function NewsCollectionControls({c,method,onMethodChange}:{c:Controller;m
     <div className="news-collection-controls-head">
       <label><span>뉴스 수집</span><select aria-label="뉴스 수집 방식" value={method === "serpapi" ? "serpapi" : "rss"} disabled={pending}
         onChange={e=>onMethodChange(e.target.value === "rss" ? rssSource : "serpapi")}>
-        <option value="rss">RSS 수집</option><option value="serpapi">SerpApi 수집</option>
+        <option value="serpapi">SerpApi 수집</option><option value="rss">RSS 수집</option>
       </select></label>
       {method==="rss" ? <ActionButton c={c} id="routes_collect" disabled={pending}
         context={{__collectionProgress:requestState}}>수집 시작</ActionButton>

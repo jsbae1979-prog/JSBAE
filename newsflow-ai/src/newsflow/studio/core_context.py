@@ -8,6 +8,7 @@ from urllib.parse import urlsplit
 
 from sqlalchemy import select
 from newsflow.db.models import IntelligenceRun, NewsArticle
+from newsflow.intelligence.news_running_time import coverage
 from newsflow.news.lifecycle import visible_news
 from newsflow.publishing.image_selection import selection
 from newsflow.publishing.service import PublishingError
@@ -66,7 +67,7 @@ def production_context(session):
             refs = [safe for ref in item["references"] if (safe := public_reference(ref))]
             if not refs:
                 raise PublishingError("검토 가능한 공개 원문 출처가 필요합니다.")
-            items.append({"rank": item["rank"], "articleId": item["article_id"],
+            items.append({"runningTime": coverage(rank, run.evidence.get("articles", [])), "rank": item["rank"], "articleId": item["article_id"],
                           "articleIds": item["article_ids"], "title": text(rank.get("title"), 200),
                           "summary": text(rank.get("summary"), 600), "reason": text(rank.get("reason"), 600),
                           "score": item.get("score"), "category": text(article.category, 80),

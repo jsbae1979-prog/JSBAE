@@ -7,7 +7,7 @@ import vm from "node:vm";
 const source = readFileSync(new URL("../frontend/src/studio/core/CharacterStudio.tsx", import.meta.url), "utf8");
 const selection = source.slice(source.indexOf("  const perKey ="), source.indexOf("  const caps ="))
   .replace("setPer(value: string)", "setPer(value)");
-const saveFunction = source.slice(source.indexOf("  async function saveSettings()"), source.indexOf("  async function quote()"));
+const saveFunction = source.slice(source.indexOf("  async function saveSettings()"), source.indexOf("  async function quote("));
 const resetFunction = source.slice(source.indexOf("  function reset("), source.indexOf("  function startFromCharacter()"));
 
 function contextFor(job, perOverrides = {}) {
@@ -115,7 +115,7 @@ test("manual execution catalog flag honors quote-only state and keeps existing t
 });
 
 test("a retained quote is reused after loading settings while expired quotes open a fresh prepare approval", async () => {
-  const quoteFunction = source.slice(source.indexOf("  async function quote()"), source.indexOf("  function action("));
+  const quoteFunction = source.slice(source.indexOf("  async function quote("), source.indexOf("  async function reviewNextClip("));
   for (const retained of [true, false]) {
     const events = [];
     const context = { FormData, URLSearchParams, job: { id: "a", studio_selection: {} },
@@ -136,7 +136,7 @@ test("a retained quote is reused after loading settings while expired quotes ope
 
 
 test("unsaved edited script cannot save settings or open a quote approval", async () => {
- const quoteFunction=source.slice(source.indexOf("  async function quote()"),source.indexOf("  function action("));
+ const quoteFunction=source.slice(source.indexOf("  async function quote("),source.indexOf("  async function reviewNextClip("));
  const context={sending:{current:false},pendingReferenceCopy:false,scriptDirty:true};
  vm.createContext(context);vm.runInContext(quoteFunction,context);
  await vm.runInContext("quote()",context);

@@ -70,11 +70,12 @@ class FakeIdentity:
     def __init__(self):
         self.calls = 0
         self.channel = CHANNEL
+        self.snippet = None
 
     def get_channels(self, access_token):
         self.calls += 1
         return IdentityHTTPResponse(200, json.dumps({
-            "kind": "youtube#channelListResponse", "items": [{"id": self.channel}],
+            "kind": "youtube#channelListResponse", "items": [{"id": self.channel, "snippet": self.snippet}],
         }).encode())
 
 
@@ -164,6 +165,31 @@ def test_status_does_not_decrypt_or_contact_google(service, monkeypatch):
     assert service.identity.calls == 0
 
 
+def test_refreshable_access_and_expired_grant_then_new_consent(service):
+    from newsflow.db.models import AppSetting
+    from newsflow.studio.read_models import rows
+
+    account_id = connect(service)
+    key = f"youtube.refresh_end.{account_id}"
+    past = utcnow() - timedelta(minutes=2)
+    with service.sessions.begin() as session:
+        session.get(OAuthConnection, account_id).expires_at = past
+    assert service.accounts()[0]["ready"]
+    with service.sessions.begin() as session:
+        session.add(AppSetting(key=key, value=past.isoformat()))
+    status = service.accounts()[0]
+    assert not status["ready"] and status["error_code"] == "expired"
+    with service.sessions() as session:
+        studio = rows(session, "PlatformAccount", "id platform status api_ready")[0]
+        assert not studio["api_ready"] and studio["status"] != "connected"
+    assert len(service.tokens.calls) == 1
+    service.begin(consent=True, account_id=account_id)
+    service._workers[account_id].join(5)
+    assert service.accounts()[0]["ready"]
+    with service.sessions() as session:
+        assert session.get(AppSetting, key) is None
+
+
 def test_client_separate_encrypted_storage_and_no_environment_override(service, monkeypatch):
     service.save_client(CLIENT)
     raw = service.client_store.path.read_bytes()
@@ -201,6 +227,94 @@ def test_success_stores_metadata_and_returns_bound_token_without_extra_http(serv
         assert session.scalar(select(OAuthLifecycleOperation.status)) == "youtube_completed"
     assert "test-desktop-secret" not in str(service.status())
     assert "nf-synthetic-access" not in str(service.status())
+
+
+def test_add_second_channel_and_wrong_reconnect_preserves_both(service):
+    from newsflow.studio.read_models import rows
+    service.identity.snippet = {"title":"첫 번째 채널","customUrl":"@Channel.One"}
+    first = connect(service)
+    with service.sessions() as s:
+        original = s.get(PlatformAccount,first).credential_ref
+    service.identity.channel = "UC" + "b"*22
+    service.identity.snippet = {"title":"두 번째 채널","customUrl":"@둘째채널"}
+    second = service.begin(consent=True)
+    service._workers[second].join(5)
+    service.begin(account_id=first, consent=True)
+    service._workers[first].join(5)
+    available = {a["id"]:a for a in service.accounts()}
+    assert available[first]["ready"] and available[second]["ready"]
+    assert available[first]["error_code"]=="identity_mismatch"
+    assert available[first]["channel_handle"]=="@Channel.One"
+    assert available[second]["channel_handle"]=="@둘째채널"
+    assert service.access_for_upload(first,consent=True)[1] == CHANNEL
+    assert service.access_for_upload(second,consent=True)[1] == service.identity.channel
+    with service.sessions() as s:
+        assert s.get(PlatformAccount,first).credential_ref==original
+        projected={r["id"]:r for r in rows(s,"PlatformAccount","id label platform status api_ready")}
+        assert projected[second]["channel_title"]=="두 번째 채널" and projected[first]["channel_id"]==CHANNEL
+    duplicate = service.begin(consent=True)
+    service._workers[duplicate].join(5)
+    assert len(service.vault.data)==2
+    assert [a["id"] for a in service.accounts() if a["ready"]]==[first,second]
+
+
+def test_explicit_target_rejects_wrong_grant_then_accepts_correct_channel(service):
+    first = connect(service)
+    target = "UC" + "c" * 22
+    service.identity.snippet = {"title":"First", "customUrl":"@First"}
+    second = service.begin(consent=True, expected_channel_id=target, login_hint="owner@example.com")
+    service._workers[second].join(5)
+    row = next(a for a in service.accounts() if a["id"] == second)
+    assert row["error_code"] == "target_mismatch" and not row["ready"]
+    assert row["requested_channel"] == target and row["returned_channel"] == "@First · " + CHANNEL
+    assert len(service.vault.data) == 1
+    service.identity.channel = target
+    guest_calls = []
+    service.browser.open_guest = guest_calls.append
+    assert service.status()["guest_login"]
+    service.begin(consent=True, account_id=second, guest_login=True)
+    service._workers[second].join(5)
+    assert len(guest_calls) == 1
+    assert service.access_for_upload(first, consent=True)[1] == CHANNEL
+    assert service.access_for_upload(second, consent=True)[1] == target
+    assert not next(a for a in service.accounts() if a["id"] == second)["returned_channel"]
+
+
+def test_refresh_legacy_channel_resolves_name_without_guess_or_upload(service):
+    first=connect(service)
+    assert service.accounts()[0]["channel_handle"] is None
+    service.identity.snippet={"title":"NewsFlowShorts","customUrl":"legacy-name"}
+    with pytest.raises(YouTubeConnectionError): service.refresh_profile(first)
+    service.refresh_profile(first,consent=True)
+    assert service.accounts()[0]["label"]=="NewsFlowShorts" and service.accounts()[0]["channel_handle"] is None
+    service.identity.snippet["customUrl"]="@VerifiedName"
+    service.refresh_profile(first,consent=True)
+    assert service.accounts()[0]["channel_handle"]=="@VerifiedName"
+    service.identity.channel="UC"+"c"*22
+    service.identity.snippet["customUrl"]="@Unrelated"
+    with pytest.raises(YouTubeConnectionError): service.refresh_profile(first,consent=True)
+    assert service.accounts()[0]["channel_handle"]=="@VerifiedName"
+    assert len(service.tokens.calls)==1 and len(service.vault.data)==1 and service.accounts()[0]["ready"]
+
+
+def test_profile_refresh_after_expiry_uses_one_identity_lookup(service):
+    service.tokens.response=token_response(expires_in=10)
+    key=connect(service)
+    service.tokens.response=token_response()
+    service.identity.snippet={"title":"검증한 이름","customUrl":"@Verified"}
+    service.refresh_profile(key,consent=True)
+    assert service.identity.calls==2 and len(service.tokens.calls)==2
+    assert service.accounts()[0]["channel_title"]=="검증한 이름"
+
+
+def test_cancel_valid_reconnect_restores_old_grant(service):
+    key=connect(service)
+    before=dict(service.vault.data)
+    service.listener_factory=lambda: type("HeldListener",(FakeListener,),{"hold":True})()
+    service.begin(consent=True,account_id=key)
+    service.cancel(key)
+    service._workers[key].join(5)
+    assert service.accounts()[0]["ready"] and service.vault.data==before
 
 
 def test_failed_exchange_never_retries_and_sanitizes(service):

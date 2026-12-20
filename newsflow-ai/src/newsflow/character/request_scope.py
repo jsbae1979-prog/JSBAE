@@ -5,11 +5,21 @@ An unrelated completed unknown journal is retained, never replayed or charged as
 zero. The same operation, an active request, or an unclassifiable unknown stays blocked.
 """
 import hashlib
+from contextvars import ContextVar
 import json
 import re
 from .schema import CharacterError
 
-EPISODE=re.compile(r"episode:([a-f0-9]{32}):script:[1-9][0-9]*\Z")
+EPISODE=re.compile(r"episode:([a-f0-9]{32}):script:(?:[1-9][0-9]*|format-v2)\Z")
+studio_authorization = ContextVar('character_studio_authorization', default=None)
+
+
+def completed_foreign_productions(session, rows, provider, model, kind, request_id):
+    scope = studio_authorization.get()
+    if not scope or scope[1:] != (provider, model, kind, request_id):
+        return set()
+    from newsflow.scheduler.content_workflow import completed_other_trend_requests
+    return completed_other_trend_requests(session, scope[0], rows)
 
 def operation_for(*,kind,instruction,payload,model,request_id,image_bytes=None):
     match=EPISODE.fullmatch(request_id)

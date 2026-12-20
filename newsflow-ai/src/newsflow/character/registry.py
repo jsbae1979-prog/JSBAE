@@ -12,7 +12,7 @@ from typing import Literal
 from uuid import uuid4
 
 from filelock import FileLock, Timeout
-from pydantic import Field, field_validator, model_validator
+from pydantic import ConfigDict, Field, field_validator, model_validator
 from newsflow.publishing.service import PublishingError
 
 from .schema import Strict, CharacterError
@@ -108,6 +108,33 @@ class CharacterProfile(Strict):
         return self
 
 
+class StudioVoiceProfile(Strict):
+    """Portable direction for native performance, distinct from provider voice IDs."""
+    # Ask the director for explicit values (empty text when irrelevant). Local
+    # validation still reads older profiles that only stored a timbre or a pace.
+    model_config = ConfigDict(json_schema_extra={'required':['language','gender','age','timbre','style','pace','emotion']})
+    language: str = Field(default='ko', max_length=32)
+    gender: str = Field(default='', max_length=30)
+    age: str = Field(default='', max_length=40)
+    timbre: str = Field(default='', max_length=100)
+    style: str = Field(default='', max_length=100)
+    pace: str = Field(default='', max_length=40)
+    emotion: str = Field(default='', max_length=60)
+
+
+class StudioTraits(Strict):
+    """Optional casting fields, kept outside the legacy AI-generated profile schema."""
+    wardrobe: str = Field(default='', max_length=200)
+    voice_id: str = Field(default='', pattern=r'^[A-Za-z0-9_-]{0,100}$')
+    voice: str = Field(default='', max_length=160)
+    voice_profile: StudioVoiceProfile | None = None
+
+    @model_validator(mode='before')
+    @classmethod
+    def safe_values(cls, value):
+        return safe_text(value)
+
+
 def safe_path(path: Path, root: Path):
     if not path.is_relative_to(root): raise CharacterError()
     for candidate in (path, *path.parents):
@@ -151,15 +178,16 @@ class CharacterRegistry:
             record = json.loads(path.read_text(encoding='utf-8'))
             if (record.get('schema_version') != 1 or record.get('id') != identifier
                     or type(record.get('revision')) is not int or record['revision'] < 1
-                    or set(record) != {'schema_version','id','revision','asset','profile','created_at','updated_at'}):
+                    or set(record) - {'studio'} != {'schema_version','id','revision','asset','profile','created_at','updated_at'}):
                 raise ValueError
             profile = CharacterProfile.model_validate(record['profile'])
+            traits = StudioTraits.model_validate(record.get('studio', {})).model_dump(exclude_defaults=True)
             asset = record['asset']
             if not isinstance(asset, str) or not ASSET_ID.fullmatch(asset): raise ValueError
             image = self.images.asset(asset)
             sha = hashlib.sha256(image.read_bytes()).hexdigest()
             if sha != asset[7:-4]: raise ValueError
-            return {**{k:v for k,v in record.items() if k != 'profile'}, **profile.model_dump(),
+            return {**{k:v for k,v in record.items() if k not in {'profile','studio'}}, **profile.model_dump(), **traits,
                     'url': '/image-studio/assets/' + asset,
                     'reference_image': {'asset':asset, 'sha256':sha}}
         except (OSError, ValueError, TypeError, KeyError, PublishingError):
@@ -171,9 +199,59 @@ class CharacterRegistry:
         return [self.get(path.stem) for path in sorted(self.root.glob('char_*.json'))
                 if PROFILE_ID.fullmatch(path.stem)]
 
+    def _series_data(self):
+        try:
+            path = safe_path(self.root / 'series-cast.json', self.root)
+            if not path.is_file() or path.stat().st_size > 131072:
+                return {}
+            data = json.loads(path.read_bytes())
+            if not isinstance(data, dict) or data.get('version') != 1 or not isinstance(data.get('groups'), list):
+                return {}
+        except (OSError, ValueError, CharacterError, RecursionError):
+            return {}
+        return data
+
+    def series_styles(self):
+        styles = self._series_data().get("series_styles")
+        if not isinstance(styles, dict):
+            return {}
+        # Never accept free-form prompt text from a preset file.
+        return {name: style for name, style in styles.items()
+                if 0 < len(name) <= 60 and name.strip() == name and style == "실사풍"}
+
+    def series_groups(self, available):
+        """Local cast presets point to library IDs, never to mutable display names."""
+        data = self._series_data()
+        groups, seen = [], set()
+        for group in data.get('groups', []):
+            if not isinstance(group, dict):
+                continue
+            series, name, cast = (group.get(k) for k in ('series', 'name', 'cast'))
+            if not all(isinstance(s, str) and s.strip() and len(s) <= 60 for s in (series, name)):
+                continue
+            if (series, name) in seen or not isinstance(cast, dict) or not 1 <= len(cast) <= 24:
+                continue
+            if not all(k in available and isinstance(role, str) and role.strip() and len(role) <= 80
+                       for k, role in cast.items()):
+                continue
+            try:
+                safe_text([series, name, cast])
+            except ValueError:
+                continue
+            groups.append(dict(series=series, name=name, cast=cast))
+            seen.add((series, name))
+        return groups
+
     def save(self, profile, asset, identifier=None, expected_revision=None):
         try:
-            validated = CharacterProfile.model_validate(profile).model_dump()
+            if isinstance(profile, CharacterProfile):
+                profile = profile.model_dump()
+            if not isinstance(profile, dict):
+                raise CharacterError()
+            trait_fields = StudioTraits.model_fields
+            traits = StudioTraits.model_validate({k:v for k,v in profile.items() if k in trait_fields})
+            validated = CharacterProfile.model_validate({k:v for k,v in profile.items() if k not in trait_fields}).model_dump()
+            previous = {}
             if not isinstance(asset, str) or not ASSET_ID.fullmatch(asset): raise CharacterError('reference')
             self.images.asset(asset)  # Existing image validator owns path, decoding and content-addressed hash.
             with self._lock():
@@ -186,8 +264,12 @@ class CharacterRegistry:
                     if type(expected_revision) is not int or expected_revision != old['revision']:
                         raise CharacterError('blocked')
                     revision, created = old['revision'] + 1, old['created_at']
+                    previous = {k:old[k] for k in trait_fields if k in old}
                 record = {'schema_version':1,'id':identifier,'revision':revision,'asset':asset,
                           'profile':validated,'created_at':created,'updated_at':stamp}
+                fields = {**previous, **traits.model_dump(exclude_unset=True)}
+                if any(fields.values()):
+                    record['studio'] = {k:v for k,v in fields.items() if v}
                 atomic_json(self._path(identifier), record, self.root)
                 return self.get(identifier)
         except Timeout:

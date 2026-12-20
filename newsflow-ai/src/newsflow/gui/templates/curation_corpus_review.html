@@ -1,0 +1,23 @@
+{% extends 'base.html' %}
+{% block content %}
+<section class="easy-panel">
+  <h1>선정 기사 출처 검토</h1>
+  <p>선정 문구와 실제 기사가 같은 사건인지 확인하세요. 바른 기사를 선택하고, 해당 기사에 근거한 문구만 남겨 주세요. 추가 API 호출은 없습니다.</p>
+  <p>점수는 AI의 기존 평가입니다. 기사를 바꿀 때 점수가 해당 사건의 평가인지도 확인하세요.</p>
+  <form method="post" action="/news/curation/{{ run_id }}/review">
+    {{ csrf_field() }}
+    {% for row in rows %}<fieldset><legend>선정 결과 {{ loop.index }}</legend>
+      <label>연결할 기사<select name="selected_ids" required>
+        {% for article in articles %}<option value="{{ article.id }}" {% if article.id == row.selected_article_id %}selected{% endif %}>{{ article.title }}</option>{% endfor %}
+      </select></label>
+      <p>AI가 적은 출처 제목: {{ row.source_title }}</p>
+      <label>선정 이유<textarea name="reason" maxlength="500" required>{{ row.reason }}</textarea></label>
+      <label>기사 요약<textarea name="summary" maxlength="500" required>{{ row.summary }}</textarea></label>
+      <label>피드 제목<textarea name="title" maxlength="80" required>{{ row.feed_copy.title }}</textarea></label>
+      <label>피드 핵심 설명<textarea name="description" maxlength="140" required>{{ row.feed_copy.description }}</textarea></label>
+    </fieldset>{% endfor %}
+    <label><input type="checkbox" name="confirmed" value="true" required> 기사별 출처와 수정 내용을 확인했습니다.</label>
+    <button type="submit">검증하고 분석 결과 저장</button>
+  </form>
+</section>
+{% endblock %}

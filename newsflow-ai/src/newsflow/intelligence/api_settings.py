@@ -15,6 +15,7 @@ import hashlib
 import json
 import re
 import uuid
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_UP, Decimal, InvalidOperation
@@ -228,7 +229,8 @@ def _usage(rows: list[APIRequestReservation], now: datetime) -> dict:
     return {
         "calls": len(current), "held_usd": str(sum((Decimal(row.reserved_usd) for row in current), Decimal(0))),
         "estimated_usd": str(sum((Decimal(row.estimated_usd or "0") for row in current), Decimal(0))),
-        "reported_usd": str(sum((Decimal(row.estimated_usd or "0") for row in current), Decimal(0))),
+        "reported_usd": str(sum((Decimal(row.estimated_usd or "0") for row in current
+                                 if (row.usage or {}).get('accounting') != 'estimated_duration_bound'), Decimal(0))),
         "pending": sum(row.status == "reserved" for row in rows),
         "unknown": sum(row.status == "unknown" for row in rows),
         "test_calls": sum(row.test_only for row in current), "vendor_billing": "NOT VERIFIED",
@@ -269,7 +271,7 @@ def _reasons(settings: APISettings, key: dict, capability: str, now: datetime, *
     return reasons
 
 
-def _readiness(sessions, provider, key_store, capability="search", *, fake=False, posting_copy=False) -> dict:
+def _readiness(sessions, provider, key_store, capability="search", *, fake=False, posting_copy=False, posting_projects=None) -> dict:
     from dataclasses import asdict
 
     from .api_connection import read_connection_check
@@ -281,9 +283,13 @@ def _readiness(sessions, provider, key_store, capability="search", *, fake=False
         reviews = _unknown_analysis_reviews(session, settings, rows)
         rejected = _confirmed_rejections(session, rows)
         posting_ids = set()
-        if posting_copy or capability == "analysis":
-            from newsflow.publishing.request_scope import reviewed_character_unknowns
-            posting_ids = reviewed_character_unknowns(session, settings, rows)
+        if posting_copy:
+            from newsflow.publishing.request_scope import posting_review_history
+            posting_ids = posting_review_history(session, settings, rows, posting_projects)
+        from .news_request_review import risk_reviews
+        prior, cross_reviews = risk_reviews(session, settings, rows)
+        if capability == "analysis" and not posting_copy:
+            posting_ids = prior | {r["id"] for r in cross_reviews if r["acknowledged"]}
     key = key_store.status() if key_store is not None else {"configured": False}
     usage = _usage(rows, now)
     reasons = _reasons(settings, key, capability, now, fake=fake)
@@ -296,7 +302,7 @@ def _readiness(sessions, provider, key_store, capability="search", *, fake=False
             "configured": bool(key.get("configured")), "authentication_verified": auth,
             "request_succeeded": bool(auth and settings.request_succeeded_at), "settings": settings,
             "connection_check": asdict(read_connection_check(sessions, provider)),
-            "usage": usage, "unknown_analysis_reviews": reviews,
+            "usage": usage, "unknown_analysis_reviews": reviews, "other_news_risks": cross_reviews,
             "acknowledged_unknown_analyses": len(acknowledged),
             "disclaimer": DISCLAIMER, "account_evidence": "USER CONFIRMED" if
             _recent(settings.billing_confirmed_at, now) else "NOT VERIFIED"}
@@ -418,6 +424,49 @@ def _card_unknown_review(session, settings, rows, context):
              "unknowns": {r.id: _unknown_fingerprint(r) for r in unknown}}
     token = hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     return {"token": token, "requests": [r.request_id for r in unknown], "ids": {r.id for r in unknown}}
+
+
+image_topic_consent = ContextVar('image_topic_consent', default=None)
+
+
+def image_topic_review(session, settings, rows, request_id):
+    """Review one new suggestion without clearing or replaying earlier receipts."""
+    from .api_providers import MAX_REQUEST_BYTES
+    if settings.provider != 'claude_api' or not re.fullmatch(r'(?:image-topic|synopsis):[0-9a-f]{32}',request_id):
+        return None
+    def separate_operation(row):
+        if row.kind == 'script' and re.fullmatch(r'[0-9a-f]{32}', row.request_id):
+            return True
+        # Either studio can review a separate, finished episode's uncertainty.
+        # Neither may acknowledge another suggestion, a malformed operation or a live job.
+        from newsflow.character.request_scope import EPISODE, validate_operation
+        from newsflow.character.schema import CharacterError
+        # A completed character take review cannot be a topic or synopsis.
+        # Only acknowledge this exact receipt in the existing one-shot consent.
+        qc = row.kind == 'analysis' and re.fullmatch(
+            r'[a-f0-9]{32}:s[1-9]\d*-t[1-9]\d*:(?:draft:)?qc', row.request_id)
+        if not (qc or (row.kind == 'script' and EPISODE.fullmatch(row.request_id))) or not isinstance(row.bounds, dict):
+            return False
+        try:
+            op = validate_operation(row.bounds.get('character_operation'), row.kind, row.request_id)
+        except CharacterError:
+            return False
+        return op['action'] == ('analysis' if qc else 'story')
+
+    unresolved = [r for r in rows if r.status in {'unknown','reserved'}]
+    if not unresolved or any(r.status != 'unknown' or not r.finished_at or r.test_only
+            or not separate_operation(r)
+            or r.model != settings.model or r.provider != settings.provider for r in unresolved):
+        return None
+    upper = APIBudgetService._cost({'prompt_tokens':MAX_REQUEST_BYTES,'completion_tokens':400,'search_calls':0},_prices(settings))
+    if not 0 < upper <= settings.request_limit_usd:
+        return None
+    scope = 'synopsis_once' if request_id.startswith('synopsis:') else 'image_topic_once'
+    context = {'scope':scope,'model':settings.model,'id':request_id,'upper':str(upper),
+               'previous':sorted(_unknown_fingerprint(r) for r in unresolved)}
+    token = hashlib.sha256(json.dumps(context,sort_keys=True).encode()).hexdigest()
+    return {'token':token,'upper':str(upper),'previous':str(sum(Decimal(r.reserved_usd) for r in unresolved)),
+            'ids':{r.id for r in unresolved}}
 
 
 def _limit_reasons(settings: APISettings, rows: list[APIRequestReservation], now: datetime, *,
@@ -572,10 +621,10 @@ class APIBudgetService:
         result["test_only"] = self.test_only
         return result
 
-    def posting_copy_readiness(self, provider, key_store):
+    def posting_copy_readiness(self, provider, key_store, *, posting_projects=None):
         """Only completed, previously reviewed character history is unrelated here."""
         return _readiness(self.sessions, provider, key_store, "script",
-                          fake=self.test_only, posting_copy=True)
+                          fake=self.test_only, posting_copy=True, posting_projects=posting_projects)
 
     def reserve_posting_copy(self, **kwargs):
         return self._reserve(**kwargs, posting_copy=True)
@@ -616,6 +665,11 @@ class APIBudgetService:
                              max_output_tokens=max_output_tokens, key_store=key_store,
                              episode_review=story_review)
 
+    def reserve_episode_story_cost(self, *, provider, request_id, model, max_output_tokens, key_store, cost_review, operation, story_review=None):
+        return self._reserve(provider=provider, request_id=request_id, kind='script', model=model,
+                             max_output_tokens=max_output_tokens, key_store=key_store,
+                             episode_cost_review=cost_review, character_operation=operation, episode_review=story_review)
+
     def reserve_first_search(self, *, provider: str, model: str, authentication_at: str,
                              key_store, consent: bool, max_cost_usd: str | None = None) -> Reservation:
         """One explicitly approved bootstrap request per authentication.
@@ -639,11 +693,12 @@ class APIBudgetService:
     def _reserve(self, *, provider: str, request_id: str, kind: str, model: str, max_input_tokens: int | None = None,
                  max_output_tokens: int, key_store, max_search_calls: int = 0,
                  first_search_authentication: str | None = None, card_review_token: str = "", episode_review=None,
-                 character_operation=None, posting_copy=False) -> Reservation:
+                 character_operation=None, posting_copy=False, episode_cost_review=None, posting_projects=None,
+                 studio_input_bytes=None) -> Reservation:
         _provider(provider)
         if kind not in ("search", "analysis", "script") or not re.fullmatch(r"[A-Za-z0-9:._-]{1,128}", request_id):
             raise APISettingsError("API 요청 식별자와 작업 유형을 확인하세요.")
-        for value, lower, upper in ((max_output_tokens, 1, 100_000),
+        for value, lower, upper in ((max_output_tokens, 1, 128_000 if model == 'claude-sonnet-4-6' else 100_000),
                                     (max_search_calls, 0, 1)):
             if type(value) is not int or not lower <= value <= upper:
                 raise APISettingsError("API 요청의 토큰·검색 상한이 불명확하여 차단합니다.")
@@ -668,40 +723,119 @@ class APIBudgetService:
             key = key_store.status() if key_store is not None else {"configured": False}
             reasons = _reasons(settings, key, kind, now, fake=self.test_only,
                                first_search=first_search_authentication is not None)
+            trend_scope = None
+            if character_operation is not None and provider == 'claude_api':
+                from newsflow.scheduler.content_workflow import scoped_authoring_run
+                trend_scope = scoped_authoring_run(session, request_id, provider, model, kind)
+            if episode_cost_review is not None or trend_scope:
+                reasons = [reason for reason in reasons if reason != '1회 실행 비용 한도 필요']
             if reasons:
                 raise APISettingsError(" / ".join(reasons))
             from .api_providers import MAX_CURATION_REQUEST_BYTES, MAX_REQUEST_BYTES
             # Curation schemas have a larger transport ceiling; stories retain the normal one.
             direct_bound = (MAX_CURATION_REQUEST_BYTES if provider == "claude_api" and kind == "analysis"
                             else MAX_REQUEST_BYTES)
+            if studio_input_bytes is not None:
+                from .api_providers import studio_text_ceiling
+                if (provider != 'claude_api' or kind != 'script'
+                        or (character_operation or {}).get('action') != 'story'
+                        or type(studio_input_bytes) is not int
+                        or not MAX_REQUEST_BYTES < studio_input_bytes <= studio_text_ceiling(model, max_output_tokens)):
+                    raise APISettingsError("캐릭터 대본의 입력 크기와 예상 비용을 다시 확인하세요.")
+                direct_bound = studio_input_bytes
             input_bound = SEARCH_CONTEXT_BOUNDS[model] if max_search_calls else direct_bound
             prices = _prices(settings)
             upper = self._cost({"prompt_tokens": input_bound, "completion_tokens": max_output_tokens,
                                 "search_calls": max_search_calls}, prices)
-            if upper > settings.request_limit_usd:
+            if episode_cost_review is not None:
+                from newsflow.character.story_cost import consume
+                consume(self,settings,episode_cost_review,request_id=request_id,kind=kind,
+                        model=model,max_output_tokens=max_output_tokens)
+            if episode_cost_review is None and not trend_scope and upper > settings.request_limit_usd:
                 raise APISettingsError("이번 요청의 입력·출력·검색 상한이 1회 실행 비용 한도를 넘습니다.")
             bounds = {"accounting": "per_execution", "prompt_tokens": input_bound,
                       "completion_tokens": max_output_tokens, "search_calls": max_search_calls,
                       "request_limit_usd": str(settings.request_limit_usd)}
             character_ids = set()
+            if trend_scope:
+                trend_run, trend_policy = trend_scope
+                bounds.pop('request_limit_usd')
+                bounds.update(trend_run_id=trend_run.id, project_limit_usd=trend_policy['limit'])
+                if upper > Decimal(trend_policy['limit']):
+                    raise APISettingsError('요청 예상 비용이 이번 작품의 승인 금액을 넘습니다.')
             if character_operation is not None:
                 from newsflow.character.request_scope import unrelated_unknown_ids, previously_reviewed_ids
                 bounds["character_operation"] = character_operation
             rows = list(session.scalars(select(APIRequestReservation).where(APIRequestReservation.provider == provider)))
             if character_operation is not None:
                 character_ids = unrelated_unknown_ids(rows, character_operation, previously_reviewed_ids(session, settings, rows))
+                from newsflow.character.request_scope import completed_foreign_productions
+                foreign = completed_foreign_productions(session, rows, provider, model, kind, request_id)
+                if foreign:
+                    character_ids.update(foreign)
+                    bounds['retained_completed_trend_requests'] = sorted(foreign)
+                from newsflow.character.request_scope import studio_authorization
+                studio = studio_authorization.get()
+                if studio and studio[1:] == (provider,model,kind,request_id):
+                    from newsflow.character.studio_prior_review import matching_ids
+                    from newsflow.character.studio_schema_recovery import retained_ids
+                    repaired = retained_ids(studio[0], model, request_id, rows)
+                    if repaired:
+                        character_ids.update(repaired)
+                        bounds['replaced_schema_receipt'] = next(iter(repaired))
+                    retained = matching_ids(studio[0], model, request_id, rows)
+                    if retained:
+                        character_ids.update(retained)
+                        bounds['retained_prior_character_requests'] = sorted(retained)
+                from newsflow.scheduler.content_workflow import (completed_other_trend_requests,
+                    reviewed_prior_ids, scoped_authoring_run)
+                scope = trend_scope or scoped_authoring_run(session, request_id, provider, model, kind)
+                if scope:
+                    run, policy = scope
+                    character_ids.update(completed_other_trend_requests(session, run.id, rows))
+                    continued = reviewed_prior_ids(session, run, policy, rows)
+                    if continued:
+                        character_ids.update(continued)
+                        bounds['reviewed_prior_ids'] = sorted(continued)
+                topic = image_topic_consent.get()
+                if topic and topic[0] == request_id and kind == 'script' and max_output_tokens == 400 and not max_search_calls:
+                    review = image_topic_review(session, settings, rows, request_id)
+                    if not review or review['token'] != topic[1] or upper != Decimal(review['upper']):
+                        raise APISettingsError('주제 생성 견적이나 이전 요청 상태가 달라졌습니다.')
+                    character_ids.update(review['ids'])
+                    bounds['synopsis_review' if request_id.startswith('synopsis:') else 'image_topic_review'] = sorted(review['ids'])
+                grant = _value(session, 'trend.review-once:' + request_id)
+                if grant:
+                    from newsflow.scheduler.content_workflow import approved_review_prior
+                    prior = approved_review_prior(session, json.loads(grant), request_id, character_operation,
+                                                  rows, provider, model, upper, max_output_tokens)
+                    character_ids.add(prior.id)
+                    bounds['reviewed_prior_request'] = prior.request_id
             posting_ids = set()
             if posting_copy:
-                from newsflow.publishing.request_scope import validate_posting_request, reviewed_character_unknowns
+                from newsflow.publishing.request_scope import validate_posting_request, posting_review_history
                 validate_posting_request(session, settings, request_id, kind, max_search_calls)
-                posting_ids = reviewed_character_unknowns(session, settings, rows)
+                posting_ids = posting_review_history(session, settings, rows, posting_projects)
                 bounds["posting_copy_review"] = True
             analysis_ids = set()
             from .analysis_scope import is_news_analysis
             if is_news_analysis(session, settings, request_id, kind, max_search_calls):
-                from newsflow.publishing.request_scope import reviewed_character_unknowns
-                analysis_ids = reviewed_character_unknowns(session, settings, rows)
+                from .news_request_review import approved_ids
+                analysis_ids = approved_ids(session, settings, rows)
                 bounds["news_analysis"] = True
+            if kind == "script" and not max_search_calls and re.fullmatch(r"intelligence:[1-9][0-9]*", request_id):
+                script_run = session.get(IntelligenceRun, int(request_id.split(":")[1]))
+                if (script_run and script_run.kind == "script" and script_run.status == "running"
+                        and script_run.provider == provider and script_run.options.get("model") == model
+                        and script_run.evidence.get("curation_contract")):
+                    from .news_request_review import approved_ids
+                    # Only previously reviewed, finished requests from a separate workflow.
+                    other_work = [r for r in rows if r.status == "unknown" and r.finished_at
+                                  and (r.bounds or {}).get("character_operation")]
+                    analysis_ids.update(approved_ids(session, settings, other_work))
+            if (re.fullmatch(r"episode:[0-9a-f]{32}:script:format-v2", request_id)
+                    and (kind != "script" or not bounds.get("replaced_schema_receipt"))):
+                raise APISettingsError("대본 형식 보정에 필요한 이전 거절 기록과 현재 제작 권한을 확인하세요.")
             reviews = _unknown_analysis_reviews(session, settings, rows)
             acknowledged = {row["id"] for row in reviews if row["acknowledged"]}
             script_approval = _script_approval(session, settings, request_id, kind, rows, acknowledged)
@@ -738,6 +872,10 @@ class APIBudgetService:
                                         model=model, status="reserved", reserved_usd=str(upper), bounds=bounds,
                                         prices=prices, usage={}, test_only=self.test_only, created_at=now)
             session.add(row)
+            if episode_cost_review is not None:
+                session.add(AuditLog(level='info',event='api_character_story_cost_approved',message=json.dumps({
+                    'scope':'one_character_story','request_id':request_id,'model':model,
+                    'estimated_max_usd':str(upper)},separators=(',',':'))))
             if analysis_ids:
                 session.add(AuditLog(level="info", event="api_news_analysis_scope", message=json.dumps({
                     "scope": "new_news_analysis_only", "request_id": request_id,
@@ -798,6 +936,14 @@ class APIBudgetService:
             if status in ("cancelled", "unknown"):
                 row.status = "unknown"
             row.finished_at = utcnow()
+            if row.provider == 'claude_api' and row.status == 'success' and isinstance(usage,dict):
+                from newsflow.character.request_scope import studio_authorization
+                scope = studio_authorization.get()
+                if (scope and scope[1:] == (row.provider,row.model,row.kind,row.request_id)
+                        and all(type(usage.get(k)) is int and usage[k] == 0
+                                for k in ('cache_creation_input_tokens','cache_read_input_tokens'))
+                        and usage.get('web_search_requests',0) == 0):
+                    row.bounds = {**row.bounds,'studio_standard_input':scope[0]}
             from .comparison_approval import record_finished
 
             record_finished(session, row)

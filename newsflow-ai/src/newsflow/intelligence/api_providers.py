@@ -50,8 +50,26 @@ from .schema import Analysis, Script
 
 MAX_REQUEST_BYTES = 64000
 # The required per-article curation schema adds bounded metadata, not more source text.
-MAX_CURATION_REQUEST_BYTES = 80000
+MAX_CURATION_REQUEST_BYTES = 256000
+
+
+def studio_text_ceiling(model, output_tokens):
+    # Internal conservative envelope. Reserve one input token per serialized
+    # UTF-8 byte, leave headroom for the message wrapper and all output.
+    if model == "claude-sonnet-4-6" and type(output_tokens) is int and 0 < output_tokens <= 128000:
+        return max(MAX_REQUEST_BYTES, 200000 - output_tokens - 1024)
+    return MAX_REQUEST_BYTES
+
+
+class StudioTextRequest(dict):
+    """Local marker only. No additional fields sent in the provider JSON."""
+    def __init__(self, body, measured_bytes):
+        super().__init__(body)
+        self.input_bound = measured_bytes
+
+
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+MAX_STREAM_BYTES = 32 * 1024 * 1024
 API_MODELS = {"openai": ("gpt-4.1-mini",),
               "claude_api": ("claude-sonnet-4-6", "claude-haiku-4-5-20251001", "claude-opus-4-6")}
 
@@ -112,6 +130,29 @@ def _claude_json_object(text: str) -> dict:
     return _safe_json(text, reject_duplicates=True)
 
 
+def _selected_curation_script_payload(payload: dict) -> dict:
+    """Send only selected-article analysis to the writer; leave local evidence intact."""
+    evidence = payload.get('evidence')
+    if not isinstance(evidence, dict) or not evidence.get('curation_contract'):
+        return payload
+    result = evidence.get('analysis_result')
+    articles = evidence.get('articles')
+    if not isinstance(result, dict) or not isinstance(articles, list):
+        return payload
+    selected = {a.get('id') for a in articles if isinstance(a, dict) and type(a.get('id')) is int}
+    if not selected:
+        return payload
+    focused = {}
+    for field in ('comparisons', 'ranking'):
+        rows = result.get(field)
+        if not isinstance(rows, list):
+            return payload
+        focused[field] = [row for row in rows if isinstance(row, dict)
+                          and isinstance(row.get('article_ids'), list)
+                          and selected.intersection(row['article_ids'])]
+    return {**payload, 'evidence': {**evidence, 'analysis_result': focused}}
+
+
 def _output_schema(model, *, claude=True) -> dict:
     """Send supported wire constraints; retain the original strict local schema.
 
@@ -121,7 +162,7 @@ def _output_schema(model, *, claude=True) -> dict:
     """
     unsupported = {"minimum", "maximum", "minLength", "maxLength", "maxItems"}
     if claude:
-        unsupported.add("pattern")
+        unsupported.update({"pattern", "exclusiveMinimum", "exclusiveMaximum", "multipleOf"})
 
     def wire(value):
         if isinstance(value, list):
@@ -145,7 +186,8 @@ def _legacy_wire(schema, *, script):
     if script:
         schema['properties'].pop('analysis', None)
         schema.get('$defs', {}).pop('ScriptAnalysis', None)
-        schema.get('$defs', {}).get('Scene', {}).get('properties', {}).pop('role', None)
+        for field in ("role", "voice_link", "voice_focus"):
+            schema.get('$defs', {}).get('Scene', {}).get('properties', {}).pop(field, None)
     else:
         schema['properties'].pop('recommended_angle', None)
         props = schema.get('$defs', {}).get('Comparison', {}).get('properties', {})
@@ -235,7 +277,7 @@ class _APITransport:
         with urllib.request.build_opener(NoRedirect()).open(request, timeout=timeout) as response:
             if self.provider == 'claude_api' and json.loads(request.data).get('stream') is True:
                 from .anthropic_stream import read_message
-                return read_message(response, limit=limit, deadline=deadline, cancelled=self._cancelled)
+                return read_message(response, limit=MAX_STREAM_BYTES, output_limit=limit, deadline=deadline, cancelled=self._cancelled)
             chunks, length = [], 0
             while length <= limit:
                 self._cancelled()
@@ -252,8 +294,16 @@ class _APITransport:
         return b"".join(chunks)
 
     def _post(self, body: dict, options: Options) -> dict:
+        self.last_retried = False
         try:
-            return self._post_once(body, options)
+            try:
+                return self._post_once(body, options)
+            except ProviderError as exc:
+                delay = getattr(exc, 'curation_retry_after', None)
+                if delay is None or self.cancel_event.wait(delay):
+                    raise
+                self.last_retried = True
+                return self._post_once(body, options)
         finally:
             # Cancellation belongs to this operation, not all future requests.
             self.cancel_event.clear()
@@ -276,11 +326,26 @@ class _APITransport:
             raise APIKeyNotDispatched('credential_unavailable') from None
         try:
             raw = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-            properties = body.get("output_config", {}).get("format", {}).get("schema", {}).get("properties", {})
+            schema = body.get("output_config", {}).get("format", {}).get("schema", {})
+            properties = schema.get("properties", {})
+            definitions = schema.get("$defs", {})
         except (TypeError, ValueError, AttributeError):
             raise APIInputNotDispatched('request_invalid') from None
+        corpus_schema = ("comparisons" in properties and "ranking" in properties and
+                         any(isinstance(d, dict) and {"selected_article_id", "source_ref"} <= set(d.get("properties", {}))
+                             for d in definitions.values()))
+        # Studio visual QC sends one labelled contact sheet plus a structured verdict.
+        studio_visual = (({"pass","material_contradiction","evidence_frames","speaking_mouth_visibility",
+                          "speaking_visibility_reason","issues","correction"} <= set(properties)
+                         or set(properties) == {"still_status","evidence","correction"})
+                         and isinstance(body.get("messages"), list) and len(body["messages"]) == 1
+                         and isinstance(body["messages"][0],dict) and isinstance(body["messages"][0].get("content"), list)
+                         and sum(isinstance(item,dict) and item.get("type") == "image"
+                                 for item in body["messages"][0]["content"]) == 1)
         request_limit = (MAX_CURATION_REQUEST_BYTES if self.provider == "claude_api"
-                         and "article_groups" in properties else MAX_REQUEST_BYTES)
+                         and ("article_groups" in properties or corpus_schema or studio_visual) else MAX_REQUEST_BYTES)
+        if isinstance(body, StudioTextRequest) and self.provider == "claude_api":
+            request_limit = min(body.input_bound, studio_text_ceiling(options.model, options.max_tokens))
         if len(raw) > request_limit:
             raise APIInputNotDispatched('request_invalid')
         headers = {"Content-Type": "application/json", "Accept-Encoding": "identity"}
@@ -302,6 +367,15 @@ class _APITransport:
             self.last_usage = _usage(document, anthropic=self.provider == "claude_api")
             return document
         except urllib.error.HTTPError as exc:
+            if (self.provider == "claude_api" and (corpus_schema or "article_groups" in properties)
+                    and exc.code in (401, 403, 429)):
+                rejection = OpenAIProvider._classify(exc)
+                rejection.curation_http_rejection = exc.code
+                delay = OpenAIProvider._retry_after(exc) if exc.code == 429 else None
+                if delay is not None and delay <= 3:
+                    rejection.curation_retry_after = delay
+                exc.close()
+                raise rejection from None
             if self.provider == "claude_api" and type(OpenAIProvider._classify(exc)) is ProviderResponseError:
                 raise ProviderHTTPResponseError.from_http_error(
                     exc, recorder=self.error_recorder, secret=key, request_body=body) from None
@@ -403,7 +477,9 @@ class AnthropicProvider(_APITransport):
     endpoint = "https://api.anthropic.com/v1/messages"
 
     def _message(self, instruction: str, payload: dict, options: Options, *,
-                 search=False, analysis=False, script=False) -> dict:
+                 search=False, analysis=False, script=False, source_review=False) -> dict:
+        if script:
+            payload = _selected_curation_script_payload(payload)
         body = {
             "model": options.model, "max_tokens": options.max_tokens,
             "system": instruction, "temperature": options.temperature,
@@ -419,6 +495,7 @@ class AnthropicProvider(_APITransport):
             version = prompt_version(payload.get('evidence'))
             schema = _script_output_schema(version, payload.get('evidence')) if script else _analysis_output_schema(version)
             if analysis and payload.get("evidence", {}).get("curation_contract"):
+                body["stream"] = True  # One request; no continuation or replay.
                 from .curation import ranking_model, wire_evidence
                 from .curation_wire import INSTRUCTION, RECENCY_INSTRUCTION, derives_recency, output_schema
 
@@ -426,16 +503,36 @@ class AnthropicProvider(_APITransport):
                 ranking_schema = _output_schema(ranking_model(contract))
                 if version == "v1":
                     ranking_schema = _legacy_wire(ranking_schema, script=False)
-                schema = output_schema(ranking_schema, payload["evidence"])
-                body["system"] += INSTRUCTION
+                from .curation_wire_corpus import VERSION as CORPUS_VERSION
+                if contract.get('wire_source_binding') == CORPUS_VERSION:
+                    from .curation_wire_corpus import output_schema as corpus_schema, INSTRUCTION as corpus_instruction
+                    schema = corpus_schema(ranking_schema, payload['evidence'])
+                    body['system'] += corpus_instruction
+                else:
+                    schema = output_schema(ranking_schema, payload["evidence"])
+                    body["system"] += INSTRUCTION
                 if derives_recency(payload["evidence"]):
                     body["system"] += RECENCY_INSTRUCTION
                 if contract.get('feed_copy_version') == 1:
                     body['system'] += (' For this version ranking ALSO requires feed_copy (title, description); '
-                                       'include it alongside group_id, components, reason and summary. '
+                                       'include it alongside the required source identity, components, reason and summary. '
                                        'Follow the feed_copy instructions in curation_contract.')
+                wire = wire_evidence(payload["evidence"])
+                if contract.get('wire_source_binding') == CORPUS_VERSION:
+                    from .curation_wire_corpus import source_ref
+                    for article in wire['articles']:
+                        article['source_ref'] = source_ref(article)
                 body["messages"][0]["content"] = json.dumps(
-                    {**payload, "evidence": wire_evidence(payload["evidence"])}, ensure_ascii=False, separators=(",", ":"))
+                    {**payload, "evidence": wire}, ensure_ascii=False, separators=(",", ":"))
+            body["output_config"] = {"format": {"type": "json_schema", "schema": schema}}
+        if source_review:
+            item = {"type": "object", "additionalProperties": False,
+                    "required": ["key", "supported", "sentence_ids", "replacement"],
+                    "properties": {"key": {"type": "string", "enum": list(payload["fields"])},
+                                   "supported": {"type": "boolean"}, "replacement": {"type":"string"},
+                                   "sentence_ids": {"type": "array", "items": {"type": "string"}}}}
+            schema = {"type": "object", "additionalProperties": False, "required": ["checks"],
+                      "properties": {"checks": {"type": "array", "items": item}}}
             body["output_config"] = {"format": {"type": "json_schema", "schema": schema}}
         return self._post(body, options)
 
@@ -459,6 +556,7 @@ class AnthropicProvider(_APITransport):
 
     def analyze(self, evidence: dict, options: Options) -> dict:
         stage, stop_reason = "response_envelope", None
+        self.last_curation_wire = None
         try:
             document = self._message(prompt_instruction('analysis', evidence), {"evidence": evidence},
                                      prompt_options(options, 'analysis', prompt_version(evidence)), analysis=True)
@@ -470,16 +568,29 @@ class AnthropicProvider(_APITransport):
             stage = "result_json"
             output = _claude_json_object(text)
             if evidence.get("curation_contract"):
-                from .curation_wire import decode
+                from .curation_wire_corpus import VERSION as CORPUS_VERSION
+                if evidence['curation_contract'].get('wire_source_binding') == CORPUS_VERSION:
+                    from .curation_wire_corpus import bind_source_refs, decode
+                    output = bind_source_refs(output, evidence)
+                else:
+                    from .curation_wire import decode
 
+                self.last_curation_wire = output
                 output = decode(output, evidence)
             return output
+        except APIRequestNotDispatched:
+            raise  # Proven local preflight failures must retain their dispatch receipt.
         except AnalysisResponseError:
             raise
         except ProviderHTTPResponseError as exc:
             raise AnalysisResponseError("request_rejected", **exc.diagnostics()) from None
         except ProviderResponseError:
             raise AnalysisResponseError(stage, stop_reason=stop_reason) from None
+
+    def review_article(self, payload, options):
+        from .news_source_review import INSTRUCTION
+        document = self._message(INSTRUCTION, payload, options, source_review=True)
+        return _claude_json_object(self._text(document, search=False))
 
     def complete(self, evidence: dict, duration: int, options: Options) -> dict:
         stage, stop_reason = "response_envelope", None
@@ -488,17 +599,25 @@ class AnthropicProvider(_APITransport):
                                      prompt_options(options, 'script', prompt_version(evidence)), script=True)
             stop_reason = document.get("stop_reason")
             if stop_reason != "end_turn":
-                raise ScriptResponseError("incomplete_response", stop_reason=stop_reason)
+                exc = ScriptResponseError("incomplete_response", stop_reason=stop_reason)
+                if stop_reason == "max_tokens" and evidence.get("original_source_version"):
+                    exc.editable_text = self._text({**document, "stop_reason": "end_turn"}, search=False)
+                raise exc
             stage = "response_text"
             text = self._text(document, search=False)
             stage = "result_json"
             return _claude_json_object(text)
+        except APIRequestNotDispatched:
+            raise  # Preserve proof that no request was sent or billed.
         except ScriptResponseError:
             raise
         except ProviderHTTPResponseError as exc:
             raise ScriptResponseError("request_rejected", **exc.diagnostics()) from None
         except ProviderResponseError:
-            raise ScriptResponseError(stage, stop_reason=stop_reason) from None
+            error = ScriptResponseError(stage, stop_reason=stop_reason)
+            if stage == "result_json" and evidence.get("original_source_version"):
+                error.editable_text = text
+            raise error from None
 
     def search(self, request: SearchRequest, options: Options) -> SearchResult:
         # Retain a fixed failure stage, never the response or exception payload.

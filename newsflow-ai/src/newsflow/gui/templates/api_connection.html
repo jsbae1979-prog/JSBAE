@@ -15,8 +15,8 @@
   {% if api.usage.unknown or api.usage.pending %}
   <p class="soft-notice" role="alert">결과 불명 {{ api.usage.unknown }}건 · 진행 중 {{ api.usage.pending }}건.
   {% if api.acknowledged_unknown_analyses|default(0) %}기존 분석 {{ api.acknowledged_unknown_analyses }}건의 인지 확인을 보존했습니다. 새 기사 분석만 차단 예외 대상이며 다른 실행 조건은 유지됩니다. 검색·대본의 결과 불명 차단은 유지됩니다.
-  {% else %}새 API 호출이 차단되어 있습니다.{% endif %} 기존 기록은 유지됩니다.</p>
-  {% for review in api.unknown_analysis_reviews|default([]) %}
+  {% else %}작업별로 이전 요청의 처리·과금 확인 여부를 검사합니다.{% endif %} 기존 기록은 유지됩니다.</p>
+  {% for review in (api.unknown_analysis_reviews|default([])) + (api.other_news_risks|default([])) %}
   {% if not review.acknowledged %}
   <form method="post" action="/api-settings/{{ key }}/acknowledge-unknown-analysis" data-settings-form data-settings-watch>
     {{ csrf_field() }}

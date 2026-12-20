@@ -1,6 +1,10 @@
+import * as React from "react";
+import {createReviewEntry} from "../analysis-review.js";
 import {useState} from "react";
 import type {Item} from "../contracts";
 import {ActionButton,type Controller} from "./shared";
+
+const ReviewEntry = createReviewEntry(React);
 
 export function NewsAnalysisControls({c,selected,collectionMethod}:{c:Controller;selected?:Item;collectionMethod:string}){
   const [scope,setScope]=useState("article");
@@ -24,6 +28,7 @@ export function NewsAnalysisControls({c,selected,collectionMethod}:{c:Controller
         {all?"TOP 3 분석 · 승인":"기사 분석 · 승인"}
       </ActionButton>
     </div>
+    <ReviewEntry collectionId={config?.collectionContextId}/>
     {all&&!config?.collectionReady&&<small>이번 수집 회차의 뉴스·Trends 자료와 분석 API 설정을 확인하세요.</small>}
   </section>;
 }

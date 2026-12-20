@@ -79,8 +79,8 @@ def test_link_rejected_when_attempt_is_no_longer_current(service, terminal):
     if terminal == "cancel":
         service.cancel(account_id)
     elif terminal == "expire":
-        revision, url, _ = service._authorization_links[account_id]
-        service._authorization_links[account_id] = (revision, url, monotonic() - 1)
+        revision, url, _, guest = service._authorization_links[account_id]
+        service._authorization_links[account_id] = (revision, url, monotonic() - 1, guest)
     elif terminal == "restart":
         service.recover()
     else:

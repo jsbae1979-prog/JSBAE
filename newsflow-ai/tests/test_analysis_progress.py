@@ -17,7 +17,7 @@ def test_status_reads_exact_claim_without_writes(progress,phase):
     sessions,ctx,key=progress
     with sessions.begin() as s:
         run=IntelligenceRun(kind='analysis',provider='claude_api',status='running' if phase=='delayed' else phase,
-            created_at=utcnow()-timedelta(seconds=360 if phase=='delayed' else 35),
+            created_at=utcnow()-timedelta(seconds=660 if phase=='delayed' else 35),
             finished_at=utcnow() if phase in {'failed','success'} else None,
             message='synthetic',result={'analysis_failure':{'failure_reason':'analysis_schema'},'secret':'must-not-return'},evidence={},options={})
         s.add(run);s.flush();identifier=run.id

@@ -28,7 +28,7 @@ async def inner(scope,receive,send):
     await send({'type':'http.response.start','status':204,'headers':[]})
     await send({'type':'http.response.body','body':b''})
 
-@pytest.mark.parametrize('path',['/youtube/client','/youtube/connect','/youtube/connect/1/cancel','/youtube/connect/2/reopen'])
+@pytest.mark.parametrize('path',['/youtube/client','/youtube/connect','/youtube/connect/1/cancel','/youtube/connect/2/reopen','/youtube/connect/2/profile'])
 def test_exact_connections_reach_inner_auth(configured,path):
     owner,_,_=configured
     async def authenticated(scope,receive,send):

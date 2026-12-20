@@ -119,6 +119,21 @@ def test_regeneration_exposure_cap_blocks_before_any_new_generation(tmp_path, mo
     assert len(video.sent) == 4 and service.read(identifier)['state'] == 'clips_review'
 
 
+def test_operating_quote_confirmation_uses_only_fresh_approved_retake(tmp_path, monkeypatch):
+    service, video, identifier = reviewed(tmp_path, monkeypatch, cap='0.50')
+    service.prepare_regeneration(identifier, 1, consent=True, cost_confirmation_only=True)
+    quote_hash = service.read(identifier)['regeneration_hash']
+    assert len(video.sent) == 4
+    with pytest.raises(CharacterError):
+        service.regenerate_scenes(identifier, consent=False, quote_hash=quote_hash, cost_confirmation_only=True)
+    with pytest.raises(CharacterError):
+        service.regenerate_scenes(identifier, consent=True, quote_hash='changed', cost_confirmation_only=True)
+    with pytest.raises(CharacterError):
+        service.regenerate_scenes(identifier, consent=True, quote_hash=quote_hash)
+    service.regenerate_scenes(identifier, consent=True, quote_hash=quote_hash, cost_confirmation_only=True)
+    assert len(video.sent) == 5
+
+
 def test_expired_regeneration_quote_does_not_submit(tmp_path, monkeypatch):
     service, video, identifier = reviewed(tmp_path, monkeypatch)
     service.prepare_regeneration(identifier, 1, consent=True)

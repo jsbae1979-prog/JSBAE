@@ -11,7 +11,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 from queue import Empty, Queue
-from threading import Thread
+from threading import Lock, Thread
 from typing import Protocol
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
@@ -19,6 +19,27 @@ from .vendor.robotparser312 import RobotFileParser
 
 MAX_BYTES = 2 * 1024 * 1024
 USER_AGENT = "NewsFlowAI/0.1 (+RSS-only local reader)"
+
+# All article readers in this process share the publisher's next permitted time.
+_article_spacing_lock = Lock()
+_article_next_request: dict[str, float] = {}
+
+
+def wait_article_slot(origin: str, delay: int, timeout: int) -> None:
+    deadline = time.monotonic() + timeout
+    while True:
+        with _article_spacing_lock:
+            now = time.monotonic()
+            wait = _article_next_request.get(origin, 0) - now
+            if wait <= 0:
+                if delay:
+                    _article_next_request[origin] = now + delay
+                else:
+                    _article_next_request.pop(origin, None)
+                return
+        if now + wait > deadline:
+            raise FeedError("언론사의 요청 간격을 기다린 뒤 다시 시도하세요.", ErrorKind.ROBOTS)
+        time.sleep(wait)
 
 
 class ErrorKind(StrEnum):
@@ -184,8 +205,9 @@ class RSSAdapter(Protocol):
 
 
 class PublicRSSAdapter:
-    def __init__(self, transport: Transport | None = None):
+    def __init__(self, transport: Transport | None = None, *, article: bool = False):
         self.transport = transport or PublicTransport()
+        self.article = article
 
     def _get(self, url: str, timeout: int, approve: Callable[[str], None] | None = None) -> Response:
         for _ in range(4):
@@ -208,6 +230,8 @@ class PublicRSSAdapter:
             parts = urlsplit(validate_url(target))
             origin = f"{parts.scheme}://{parts.netloc}"
             if origin not in checked:
+                if self.article:
+                    wait_article_slot(origin, 0, timeout)
                 response = self._get(origin + "/robots.txt", timeout)
                 if response.status == 404:
                     rules = ["User-agent: *", "Allow: /"]
@@ -218,6 +242,11 @@ class PublicRSSAdapter:
                 robot = RobotFileParser()
                 robot.parse(rules)
                 checked[origin] = robot
+                interval = robot.crawl_delay(USER_AGENT)
+                if self.article and interval and interval <= timeout:
+                    with _article_spacing_lock:
+                        _article_next_request[origin] = max(_article_next_request.get(origin, 0),
+                                                            time.monotonic() + interval)
             if not checked[origin].can_fetch(USER_AGENT, target):
                 raise FeedError("robots.txt 정책에서 이 RSS 경로를 허용하지 않습니다.", ErrorKind.ROBOTS)
             # Local manual collector makes one feed request per source. For crawl-delay,
@@ -227,7 +256,9 @@ class PublicRSSAdapter:
                 raise FeedError(
                     "robots.txt 요청 간격 정책을 지원하지 않아 수집을 중단했습니다.", ErrorKind.ROBOTS
                 )
-            if delay:
+            if delay and self.article and delay <= timeout:
+                wait_article_slot(origin, delay, timeout)
+            elif delay:
                 raise FeedError(
                     "crawl-delay가 지정된 출처는 Phase 1에서 수집하지 않습니다.", ErrorKind.ROBOTS
                 )

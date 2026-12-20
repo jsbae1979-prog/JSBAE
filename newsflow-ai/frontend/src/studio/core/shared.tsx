@@ -39,8 +39,12 @@ export function useStudio(module: string) {
       null,
     );
   const version = useRef(0);
+  const activeRead = useRef<AbortController | null>(null);
   const load = useCallback(async () => {
     const n = ++version.current;
+    activeRead.current?.abort();
+    const controller = new AbortController();
+    activeRead.current = controller;
     setLoading(true);
     setError("");
     try {
@@ -48,6 +52,7 @@ export function useStudio(module: string) {
         const r = await fetch(url, {
           credentials: "same-origin",
           cache: "no-store",
+          signal: controller.signal,
         });
         if (!r.ok)
           throw Error(
@@ -56,7 +61,7 @@ export function useStudio(module: string) {
         return r.json();
       };
       const [v, c] = await Promise.all([
-        fetchJson(`/api/studio/modules/${module}`),
+        fetchJson(module === "trend-voice" ? "/api/studio/modules/shorts?section=trend-voice" : module === "library" ? "/api/studio/modules/library?section=items" : `/api/studio/modules/${module}`),
         ["shorts", "news"].includes(module)
           ? fetchJson("/api/studio/production-context")
           : Promise.resolve({ schemaVersion: 1, top3: [], selection: null }),
@@ -82,8 +87,14 @@ export function useStudio(module: string) {
   }, [module]);
   useEffect(() => {
     void load();
+    const channel = module === "library" && typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("newsflow-library") : null;
+    if (channel) channel.onmessage = event => {
+      if (event.data?.type === "character-project-deleted") void load();
+    };
     return () => {
+      channel?.close();
       ++version.current;
+      activeRead.current?.abort();
     };
   }, [load]);
   function open(id: string, ctx: Item = {}) {

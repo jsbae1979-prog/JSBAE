@@ -64,7 +64,7 @@ class TikTokVault:
             raise TikTokError("storage")
 
     def _backend(self):
-        if not self.synthetic and not production_enabled():
+        if not self.synthetic and not (getattr(self,"desktop_enabled",False) or production_enabled()):
             raise TikTokError("blocked")
         if self.kernel is None:
             if self.protector:
@@ -72,7 +72,7 @@ class TikTokVault:
             else:
                 if sys.platform != "win32":
                     raise TikTokError("storage")
-                cipher, sid, native = _DPAPI(), _owner_sid(), True
+                cipher, sid, native = getattr(self,"native_factory",_DPAPI)(), _owner_sid(), True
             self.kernel = _ProductionDPAPIFileKernel(self.root, cipher, sid, native=native,
                                                     synthetic_only=self.synthetic, account_validator=tiktok_key)
         return self.kernel

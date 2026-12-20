@@ -1,0 +1,16 @@
+{% extends 'base.html' %}
+{% block content %}
+<section class="easy-panel">
+  <h1>출처 그룹 검토 · 고급</h1>
+  <p>중복되거나 누락된 그룹을 기사 번호와 비교해 수정하세요. 추가 API 호출은 없습니다. 모든 출처와 숫자 검사를 다시 통과해야 저장됩니다.</p>
+  <details><summary>수집 기사 번호와 제목 보기</summary>
+  {% for article in articles %}<p>{{ article.id }} · {{ article.title }}</p>{% endfor %}
+  </details>
+  <form method="post" action="/news/curation/{{ run_id }}/review">
+    {{ csrf_field() }}
+    <label>저장된 분석 응답<textarea name="wire_json" rows="25" required>{{ wire }}</textarea></label>
+    <label><input type="checkbox" name="confirmed" value="true" required> 기사별 그룹과 수정 내용을 확인했습니다.</label>
+    <button type="submit">검증하고 분석 결과 저장</button>
+  </form>
+</section>
+{% endblock %}

@@ -9,7 +9,7 @@ from sqlalchemy import select
 
 from newsflow.db.models import APIRequestReservation, AppSetting, utcnow
 from newsflow.db.session import make_engine, migrate, session_factory
-from newsflow.intelligence.api_providers import API_MODELS
+from newsflow.intelligence.api_providers import API_MODELS, MAX_CURATION_REQUEST_BYTES
 from newsflow.intelligence.api_settings import (
     APIBudgetService,
     APISettingsError,
@@ -311,10 +311,50 @@ def test_stale_balance_is_not_a_gate_but_unknown_model_still_blocks(sessions, st
     configured(sessions)
     with sessions.begin() as session:
         _set(session, "api_claude_api_billing_confirmed_at", (utcnow() - timedelta(hours=25)).isoformat())
-    assert reserve(FakeAPIBudgetService(sessions), store).reserved_usd == Decimal('0.255000')
+    expected = Decimal(MAX_CURATION_REQUEST_BYTES * 3 + 1000 * 15) / 1_000_000
+    assert reserve(FakeAPIBudgetService(sessions), store).reserved_usd == expected
     configured(sessions, model="claude-unknown")
     with pytest.raises(APISettingsError, match="미검증"):
         reserve(FakeAPIBudgetService(sessions), store, "analysis:2", model="claude-unknown")
+
+
+def test_trend_uses_its_project_budget_for_its_own_claude_request(sessions, store, monkeypatch):
+    from uuid import uuid4
+    from newsflow.db.models import ProductionSchedule, ScheduledRun
+    from newsflow.scheduler import content_workflow as workflow
+
+    configured(sessions, request_limit_usd="0.01")
+    run_id = uuid4().hex
+    request_id = workflow.authoring_request_id(run_id, 'reference_analysis')
+    policy = dict(mode='trend_shorts', analysis_provider='claude_api', analysis_model='claude-sonnet-4-6', limit='20')
+    monkeypatch.setattr(workflow, 'validate_authorization', lambda schedule, run: policy)
+    with sessions.begin() as session:
+        schedule_id = uuid4().hex
+        session.add(ProductionSchedule(id=schedule_id, name='trend', kind='once', local_time='09:00',
+            weekdays=[], options={'content_authorization':policy}, status='finished'))
+        session.flush()
+        session.add(ScheduledRun(id=run_id, job_id=uuid4().hex, schedule_id=schedule_id, scheduled_for=utcnow(),
+            status='running', message='', options={'content_workflow':{'state':'inflight','stage':1,'reserved':'1',
+            'mode':'trend_shorts','reference_analysis_enabled':True,'request_id':request_id}}))
+    budget = FakeAPIBudgetService(sessions)
+    def submit(req):
+        return budget.reserve_character(operation={'version':1,'action':'topics','key':'a'*64,'job_id':''},
+            provider='claude_api',request_id=req,kind='script',model=policy['analysis_model'],
+            max_output_tokens=1000,key_store=store)
+    token = workflow.active_trend_run.set(run_id)
+    try:
+        with pytest.raises(APISettingsError, match='1회 실행 비용 한도'):
+            submit(uuid4().hex)
+        receipt = submit(request_id)
+        assert Decimal('0.01') < receipt.reserved_usd < Decimal('20')
+        with sessions() as session:
+            bounds = session.get(APIRequestReservation,receipt.id).bounds
+            assert bounds['trend_run_id'] == run_id and bounds['project_limit_usd'] == '20'
+            assert 'request_limit_usd' not in bounds
+        with pytest.raises(APISettingsError, match='이미 기록된 요청'):
+            submit(request_id)
+    finally:
+        workflow.active_trend_run.reset(token)
 
 
 def test_key_rotation_and_model_mismatch_invalidate_prior_proof(sessions, store):

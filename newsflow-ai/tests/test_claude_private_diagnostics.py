@@ -6,7 +6,7 @@ from urllib.error import HTTPError
 import pytest
 from test_api_settings import sessions as sessions  # noqa: PLC0414
 from test_api_settings import store as store  # noqa: PLC0414
-from test_claude_analysis_response import analyze, latest
+from test_claude_analysis_response import SENT_BAD_RESPONSE, analyze, latest
 from test_claude_analysis_response import no_external_calls as no_external_calls  # noqa: PLC0414
 from test_claude_analysis_response import state as state  # noqa: PLC0414
 
@@ -62,7 +62,7 @@ def test_encrypt_failure_never_writes_plaintext_or_changes_original_error(state,
     with pytest.raises(IntelligenceError):
         analyze(state)
     run, _ = latest(state)
-    assert run.result == {"analysis_failure": {
+    assert run.result == {**SENT_BAD_RESPONSE, "analysis_failure": {
         "failure_reason": "request_rejected", "http_status": 400, "error_type": "invalid_request_error"}}
     assert calls == [1] and not recorder.root.exists()
 

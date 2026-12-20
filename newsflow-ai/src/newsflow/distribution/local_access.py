@@ -26,6 +26,7 @@ class LaunchSession:
         self.cookie_name = f'nf_local_{port}'
         self._clock = clock
         self._born = clock()
+        self._bootstrap_issued = self._born
         self._bootstrap = secrets.token_urlsafe(32)
         self._session = secrets.token_urlsafe(32)
         self._lock = threading.Lock()
@@ -33,9 +34,21 @@ class LaunchSession:
     def launch_url(self):
         return self.origin + '/__local/connect#' + self._bootstrap
 
+    def reopen_url(self):
+        """Issue a one-time browser claim when the Windows owner opens Start again."""
+        with self._lock:
+            now = self._clock()
+            if now - self._born > 12 * 3600:
+                self._session = secrets.token_urlsafe(32)
+                self._born = now
+            if not self._bootstrap or now - self._bootstrap_issued > 120:
+                self._bootstrap = secrets.token_urlsafe(32)
+                self._bootstrap_issued = now
+            return self.launch_url()
+
     def claim(self, token):
         with self._lock:
-            if (self._clock()-self._born > 120 or not self._bootstrap
+            if (self._clock()-self._bootstrap_issued > 120 or not self._bootstrap
                     or not re.fullmatch(r'[A-Za-z0-9_-]{43}',token) or not hmac.compare_digest(token, self._bootstrap)):
                 return None
             self._bootstrap = ''

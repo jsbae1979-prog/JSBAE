@@ -13,6 +13,7 @@ import json
 import re
 
 from .schema import CharacterError, clean_topic
+from .precision_causal import POLICY as CAUSAL_POLICY, reviewed as clip_reviewed
 from .compose import digest, run
 from .episode_story import EpisodeScript, script_instruction, script_input, prompts, validate_episode
 from .episode_policy import job_story_format, load_story_format
@@ -51,14 +52,17 @@ class EpisodeFlow:
     def __init__(self, owner):
         self.owner = owner
 
-    def create(self, topic, episode_limit, *, reference, settings, request_id, profile=None, reference_asset='', direct_video=False, direct_extension=False):
+    def create(self, topic, episode_limit, *, reference, settings, request_id, profile=None, reference_asset='', direct_video=False, direct_extension=False, image_draft_id=None, background_music=False, music_prompt=''):
         reference_only = profile is None
+        if image_draft_id is not None and (not ((type(image_draft_id) is int and image_draft_id > 0) or (isinstance(image_draft_id, str) and re.fullmatch(r'feed:[1-9][0-9]*:[1-3]:(?:attempt|design):[1-9][0-9]*', image_draft_id))) or not direct_video or not reference_only):
+            raise CharacterError('reference')
         if reference_only:
             from .reference_character import reference_snapshot
-            profile = reference_snapshot(reference, reference_asset)
+            profile = reference_snapshot(reference, reference_asset, generic_image=image_draft_id is not None)
         elif not isinstance(profile, dict) or not profile.get('id') or reference_asset:
             raise CharacterError('reference')
-        topic = clean_topic(topic, 150)
+        image_topic = clean_topic(topic, 2000) if type(image_draft_id) is int else None
+        topic = image_topic[:60].strip() if image_topic else clean_topic(topic, 150)
         if not re.fullmatch(r'[a-f0-9]{32}', request_id or ''):
             raise CharacterError('blocked')
         frozen = snapshot(settings)
@@ -77,10 +81,32 @@ class EpisodeFlow:
             raise CharacterError('reference')
         validated = CharacterProfile.model_validate({k: profile[k] for k in CharacterProfile.model_fields if k in profile})
         profile = {**validated.model_dump(), **{k: deepcopy(profile[k]) for k in
-                   ('id', 'revision', 'asset', 'reference_image') if k in profile}}
-        identity = fp([topic, reference_hash, frozen, str(per), profile]+(['direct_topic_v1',bool(direct_extension)] if direct_video else []))
+                   ('id', 'revision', 'asset', 'reference_image') if k in profile},
+                   **({'snapshot_kind': 'image_generic'} if image_draft_id is not None else {})}
+        if background_music:
+            if not image_topic or chosen['sound'] != 'on' or not model['audio']['native']:
+                raise CharacterError('media')
+            profile['background_music'] = True
+            if music_prompt:
+                profile['image_music_prompt'] = clean_topic(music_prompt, 300)
+        if image_topic:
+            profile['image_motion_topic'] = image_topic
+        identity = fp([topic, reference_hash, frozen, str(per), profile]+
+                      (['direct_topic_v1',bool(direct_extension)] if direct_video else [])+
+                      (['image_draft', image_draft_id] if image_draft_id is not None else []))
         plan = planned_direct = None
+        if not image_topic and chosen['sound'] == 'on':
+            from .reaction_audio import wants_quiet
+            if not wants_quiet(topic):
+                profile['audible_reactions'] = True
         if direct_video:
+            if image_topic:
+                # Freeze the direction for new work without changing replay identity for older requests.
+                profile['image_motion_version'] = 8
+                # Old V8 jobs have a quoted, fixed timeline. Only new work uses model timing.
+                profile['image_motion_timing'] = 'natural'
+                from .image_caption import draft_caption
+                profile['image_caption'] = draft_caption(self.owner.sessions, image_draft_id)
             from .direct_video import make_plan, prompts as direct_prompts
             plan=make_plan(topic,chosen['duration'],model,allow_continuation=direct_extension)
             planned_direct=direct_prompts(plan,chosen,profile)
@@ -107,8 +133,9 @@ class EpisodeFlow:
                 # Frozen per job, so a later setting change keeps this job's script valid.
                 job['story_format'] = load_story_format()
                 if job['story_format'] and job['story_format']['short_scenes'] and model.get('continuation_param'):
-                    job['continuity_policy'] = 'single_incident_v2'
+                    job['continuity_policy'] = 'single_incident_v3'
             if reference_only:job['character_reference_mode']='image_topic'
+            if image_draft_id is not None:job['image_draft_id']=image_draft_id
             if direct_video:
                 job.update(direct_video=True,direct_extension=direct_extension,state='script_review',script=dump(plan),
                     prompts=planned_direct,text_provider_calls=0)
@@ -117,6 +144,9 @@ class EpisodeFlow:
             return identifier, True
 
     def validate(self, job, value):
+        if job.get('precision'):
+            from .precision_video import validate
+            return validate(job,value)
         chosen = check(job['studio_selection'])
         model = CATALOG.model(chosen['video_model'])
         if not model:
@@ -128,7 +158,7 @@ class EpisodeFlow:
         value = resolve_scene_identity(value, job['character'])
         return validate_episode(value, job['duration'], model, chosen['sound'] == 'on', job_story_format(job))
 
-    def write(self, identifier, *, consent=False, review_token='', review_consent=False):
+    def write(self, identifier, *, consent=False, review_token='', review_consent=False, cost_token='', cost_consent=False):
         s = self.owner
         s.consent(consent)
         with s.lock():
@@ -142,6 +172,11 @@ class EpisodeFlow:
             if authoring is None:
                 raise CharacterError('provider')
             review_options = {}
+            if cost_token or cost_consent:
+                from .story_cost import StoryCostRequest
+                cost_review=StoryCostRequest(s,identifier,cost_token,cost_consent)
+                cost_review.context()
+                review_options['cost_review']=cost_review
             if review_token or review_consent:
                 from .story_review import StoryReviewRequest
                 review = StoryReviewRequest(s, identifier, review_token, review_consent)
@@ -152,12 +187,17 @@ class EpisodeFlow:
                                    CATALOG.model(chosen['video_model']), chosen['sound'] == 'on',
                                    [j['topic'] for j in s.listing() if j.get('character_id') == job['character_id']
                                     and j['id'] != identifier][:5], job_story_format(job), job.get('continuity_policy'))
+            if job.get('scheduled_story_plan'):
+                from .duration_plan import DurationPlan
+                plan=DurationPlan.model_validate(job['scheduled_story_plan'])
+                if plan.duration_seconds != job['duration']: raise CharacterError('blocked')
+                payload['story_plan']=plan.model_dump()
             from .episode_story import bounded_validation_feedback, validation_feedback
             if attempt > 1:
                 payload['validation_feedback'] = bounded_validation_feedback(job.get('script_validation_feedback', [])) or [
                     {'field': ['script'], 'type': 'invalid_value'}]
             remaining = amount(job['episode_limit']) - self.text_exposure(job)
-            if remaining <= 0:
+            if not cost_token and remaining <= 0:
                 raise CharacterError('budget')
             sequence = job.get('script_request_sequence', job.get('script_attempts', 0)) + 1
             job.update(state='writing', script_attempts=attempt, script_request_sequence=sequence,
@@ -167,7 +207,7 @@ class EpisodeFlow:
                 candidate = authoring.generate(script_instruction(job_story_format(job), job.get('continuity_policy')), payload, EpisodeScript,
                     Options(model=chosen['script_model'], max_tokens=4000, timeout=300),
                     provider=job['script_provider'], request_id=f'episode:{identifier}:script:{sequence}',
-                    consent=True, kind='script', max_reserved_usd=str(remaining), **review_options)
+                    consent=True, kind='script', max_reserved_usd=None if cost_token else str(remaining), **review_options)
                 story = self.validate(job, candidate)
             except Exception as error:
                 from .episode_recovery import save_candidate
@@ -245,7 +285,7 @@ class EpisodeFlow:
         s = self.owner
         with s.lock():
             job = s.read(identifier)
-            if job.get('direct_video') or job['state'] not in {'script_review', 'quoted'} or job.get('quote_approvals') or expected_hash != fp(job['script']):
+            if job.get('precision') or job.get('direct_video') or job['state'] not in {'script_review', 'quoted'} or job.get('quote_approvals') or expected_hash != fp(job['script']):
                 raise CharacterError('blocked')
             story = self.validate(job, script)
             if job.get('scenes'):
@@ -264,28 +304,55 @@ class EpisodeFlow:
     def prepare(self, identifier, *, consent=False, script_reviewed=False):
         s = self.owner
         s.consent(consent)
-        s.consent(script_reviewed)
+        from newsflow.scheduler.character_authority import automated_script_authority
+        scheduled_run = automated_script_authority(identifier)
+        if scheduled_run is None:
+            s.consent(script_reviewed)
         with s.lock():
             job = s.read(identifier)
-            if job['state'] != 'script_review':
+            from .service import quote_settings_editable
+            renewing = bool(job.get('precision') and job['state'] == 'quoted'
+                            and quote_settings_editable(job))
+            if job['state'] != 'script_review' and not renewing:
                 raise CharacterError('blocked')
             story = self.validate(job, job['script'])
             chosen = check(job['studio_selection'])
-            if job.get('direct_video'):
+            if job.get('precision'):
+                planned = job['prompts']
+            elif job.get('direct_video'):
                 from .direct_video import prompts as direct_prompts
                 planned=direct_prompts(story,chosen,job['character'])
             else:planned = prompts(story, chosen, job['character'], job_story_format(job), job.get('continuity_policy'))
             folder = s.folder(identifier)
             if digest(folder / 'reference.png') != job['reference_sha256']:
                 raise CharacterError('reference')
+            if renewing:
+                # Explicit quote renewal preserves the frozen plan and old evidence.
+                archived = {key: deepcopy(job[key]) for key in (
+                    'state', 'plan_hash', 'prompts', 'scenes', 'quote_total_usd',
+                    'quoted_at', 'quote_key_id', 'quote_hash', 'script_approval') if key in job}
+                archived['archived_at'] = now().isoformat()
+                job.setdefault('quote_history', []).append(archived)
+                for key in ('quote_total_usd', 'quoted_at', 'quote_key_id', 'quote_hash'):
+                    job.pop(key, None)
+                job['scenes'] = []
             job['state'] = 'preparing'
             s.save(job)
+            phase = 'connection'
             try:
                 video = s.video_for(job)
-                path = generation_reference(folder, chosen)
-                public = video.upload_reference(path)
+                public = None
+                if not job.get('precision'):
+                    phase = 'image_upload'
+                    path = generation_reference(folder, chosen)
+                    public = video.upload_reference(path)
                 scenes = []
                 for row in planned:
+                    if job.get('precision'):
+                        phase = 'image_upload'
+                        from .precision_video import reference_path
+                        public = video.upload_reference(reference_path(s,job,row['position']))
+                    phase = 'quote'
                     payload = video.payload(row['prompt'], row['seconds'], public)
                     if row['continuity'] == 'continue':
                         payload = self.with_start(job, payload, public)
@@ -295,6 +362,9 @@ class EpisodeFlow:
                                    'quoted_reference': public})
                 job['script_approval'] = {'at': now().isoformat(), 'sha256': fp(job['script']),
                                           'plan_hash': job['plan_hash']}
+                if scheduled_run is not None:
+                    job['script_approval'].update(source='scheduled_automatic', run_id=scheduled_run,
+                                                  human_reviewed=False)
                 job.update(scenes=scenes, quote_total_usd=str(sum(amount(x['quote_usd']) for x in scenes)),
                            quoted_at=now().isoformat(), quote_key_id=hashlib.sha256(video.credential().encode()).hexdigest(),
                            state='quoted')
@@ -302,8 +372,23 @@ class EpisodeFlow:
                 s.save(job)
                 (folder / 'script.json').write_text(json.dumps({'script': job['script'], 'approval': job['script_approval']},
                     ensure_ascii=False, indent=2), encoding='utf8')
-            except Exception:
+            except Exception as exc:
                 job['state'] = 'prepare_failed'
+                from .kling import QuoteFormatError
+                diagnostics = getattr(exc, 'safe_diagnostics', {})
+                status = diagnostics.get('http_status') if isinstance(diagnostics, dict) else None
+                allowed = {'unsupported_response', 'video_ai_key_missing', 'video_ai_auth_failed',
+                           'video_ai_credits', 'video_ai_bad_input', 'video_ai_bad_model',
+                           'video_ai_rate_limited', 'video_ai_unavailable', 'video_ai_bad_response'}
+                reason = (diagnostics.get('quote_reason') or diagnostics.get('error_code')
+                          if isinstance(diagnostics, dict) else None)
+                if reason not in allowed:
+                    reason = getattr(exc, 'code', None)
+                job['prepare_failure'] = {'phase': phase,
+                    **({'reason': reason} if reason in allowed else {}),
+                    **({'quote_shape': diagnostics['quote_shape']} if isinstance(exc, QuoteFormatError)
+                       and isinstance(diagnostics, dict) and isinstance(diagnostics.get('quote_shape'), dict) else {}),
+                    **({'http_status': status} if type(status) is int and 100 <= status <= 599 else {})}
                 s.save(job)
                 raise CharacterError('provider') from None
 
@@ -315,7 +400,7 @@ class EpisodeFlow:
             raise CharacterError('provider')
         return {**payload, field: safe_url(url)}
 
-    def submit(self, identifier, *, consent=False, quote_hash=''):
+    def submit(self, identifier, *, consent=False, quote_hash='', cost_confirmation_only=False):
         s = self.owner
         s.consent(consent)
         with s.lock():
@@ -333,13 +418,18 @@ class EpisodeFlow:
                 job.get('script_approval', {}).get('sha256') != fp(job['script'])):
                 raise CharacterError('quote_changed')
             self.validate(job, job['script'])
-            if amount(job['quote_total_usd']) + self.text_exposure(job) > amount(job['episode_limit']):
+            if not cost_confirmation_only and amount(job['quote_total_usd']) + self.text_exposure(job) > amount(job['episode_limit']):
                 raise CharacterError('budget')
             job['quote_approvals'] = [{'usd': job['quote_total_usd'], 'scope': 'initial', 'at': now().isoformat()}]
             job['approved_plan_hash'] = job['plan_hash']
+            if cost_confirmation_only:
+                job['explicit_video_approval'] = {'quote_hash':quote_hash,'plan_hash':job['plan_hash'],
+                    'usd':job['quote_total_usd'],'key_id':job['quote_key_id']}
             for scene in job['scenes']:
                 scene['approved_template_hash'] = fp(scene['payload'])
                 scene['state'] = 'waiting_dependency' if scene['continuity'] == 'continue' else 'ready'
+                if job.get('continuity_policy') == CAUSAL_POLICY and scene['position'] > 1 and scene['continuity'] == 'cut':
+                    scene['state'] = 'waiting_review'
             job['state'] = 'generating'
             s.save(job)
             self.dispatch(job)
@@ -393,7 +483,7 @@ class EpisodeFlow:
             binary = str(FFmpegAdapter.executable('ffmpeg', s.ffmpeg))
             # Direct and new story continuity use the actual final decoded frame. Decode only
             # the final second, reverse that bounded tail and take its first frame.
-            exact_end = job.get('direct_video') or job.get('continuity_policy') == 'single_incident_v2'
+            exact_end = job.get('direct_video') or job.get('continuity_policy') in {'single_incident_v2', 'single_incident_v3', 'precision-continuity-v2', CAUSAL_POLICY}
             tail = ['-sseof', '-1'] if exact_end else ['-sseof', '-0.1']
             filters = ['-vf', 'reverse'] if exact_end else []
             run([binary, '-nostdin', '-n', '-v', 'error', '-protocol_whitelist', 'file',
@@ -409,6 +499,19 @@ class EpisodeFlow:
         s.consent(consent)
         with s.lock():
             job = s.read(identifier)
+            # A check can submit dependent scenes. A cancelled scheduled run must
+            # not be restarted merely because its old project is opened in the UI.
+            from sqlalchemy import select
+            from newsflow.db.models import ScheduledRun
+            cancelled = None
+            if s.sessions is not None:
+                with s.sessions() as session:
+                    cancelled = session.scalar(select(ScheduledRun.id).where(
+                        ScheduledRun.status == 'cancelled',
+                        ScheduledRun.options['character_workflow']['artifacts']['create']['job_id'].as_string() == identifier,
+                    ).limit(1))
+            if cancelled is not None:
+                raise CharacterError('blocked')
             if job['state'] not in {'generating', 'scene_review', 'submission_unknown', 'status_or_download_failed'}:
                 raise CharacterError('blocked')
             video = s.video_for(job)
@@ -477,6 +580,23 @@ class EpisodeFlow:
                 'dependency_failed', 'dependency_quote_changed'} for r in job['scenes'])
             if not uncertain and not stopped:
                 for row in job['scenes']:
+                    if job.get('continuity_policy') == CAUSAL_POLICY and row['state'] in {'waiting_dependency','waiting_review'}:
+                        if not clip_reviewed(job['scenes'][row['position']-2]):
+                            continue
+                    if row['state'] == 'waiting_review' and job.get('continuity_policy') == CAUSAL_POLICY:
+                        if fp(row['payload']) != row['approved_template_hash']:
+                            raise CharacterError('blocked')
+                        row['state']='preparing_cut';s.save(job)
+                        try:
+                            price=amount(video.estimate(row['payload']))
+                            if price > amount(row['quote_usd']):
+                                row['state']='dependency_quote_changed'
+                                raise CharacterError('budget')
+                            row.update(state='ready',execution_quote_usd=str(price));s.save(job)
+                        except Exception:
+                            if row['state']=='preparing_cut':row['state']='dependency_failed'
+                            job['state']='scene_review';s.save(job)
+                            raise CharacterError('provider') from None
                     if row['state'] != 'waiting_dependency':
                         continue
                     parent = job['scenes'][row['from'] - 1]
@@ -518,9 +638,12 @@ class EpisodeFlow:
             states = {r['state'] for r in job['scenes']}
             job['state'] = ('clips_review' if states == {'downloaded'} else 'submission_unknown' if uncertain else
                             'scene_review' if states & {'failed', 'nsfw', 'canceled', 'dependency_failed', 'dependency_quote_changed'} else 'generating')
+            if job.get('continuity_policy') == CAUSAL_POLICY and not states & {'submitted','downloading','unknown','submitting'} and states & {'waiting_dependency','waiting_review'}:
+                job['state']='scene_review'
             s.save(job)
 
     def update_settings(self, identifier, settings, episode_limit):
+        if self.owner.read(identifier).get('precision'): raise CharacterError('blocked')
         s = self.owner
         frozen = snapshot(settings)
         with s.lock():

@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import threading
-from datetime import timedelta
+import unicodedata
+from datetime import datetime, timedelta
 from pathlib import Path
 from time import monotonic
 from typing import Any
@@ -37,7 +39,7 @@ from .callback import CALLBACK_REJECTION_MESSAGES, CallbackError, LoopbackCallba
 from .identity import (
     IDENTITY_LINK_SCOPES,
     YouTubeHTTPSIdentityTransport,
-    _channel_response,
+    _channel_item,
     grant_fingerprint,
 )
 from .production import (
@@ -63,9 +65,14 @@ _MESSAGES = {
     "not_connected": "YouTube 계정을 연결해 주세요.",
     "cancelled": "YouTube 연결을 취소했습니다.",
     "expired": "Google 인증이 만료되었습니다. 계정을 다시 연결해 주세요.",
+    "invalid_client": "Google 앱 인증정보가 거부되었습니다. Google 앱 설정 파일을 확인해 주세요.",
+    "token_rejected": "Google이 인증 요청을 거부했습니다. 앱 설정과 Google 계정을 확인해 주세요.",
     "permission_denied": "채널 조회와 업로드 권한을 모두 승인해 주세요.",
     "identity_mismatch": "연결한 YouTube 채널이 변경되었습니다. 새 계정으로 연결해 주세요.",
     "ambiguous_identity": "게시할 YouTube 채널 한 개를 확인하지 못했습니다.",
+    "target_mismatch": "Google이 다른 채널의 권한을 반환했습니다.",
+    "already_connected": "Google이 반환한 채널은 이미 연결되어 있습니다.",
+    "invalid_target": "UC로 시작하는 채널 ID와 Google 계정 이메일을 확인해 주세요.",
     "outcome_unknown": "인증 처리 결과를 확인하지 못했습니다. 자동으로 다시 요청하지 않습니다.",
     "connection_failed": "YouTube 연결에 실패했습니다. 계정과 Google 앱 설정을 확인해 주세요.",
     "callback_invalid": "Google 인증 응답을 안전하게 검증하지 못했습니다.",
@@ -79,6 +86,15 @@ class YouTubeConnectionError(Exception):
     def __init__(self, code: str = "connection_failed") -> None:
         self.code = code if code in _MESSAGES else "connection_failed"
         super().__init__(_MESSAGES[self.code])
+
+
+class ChannelSelectionError(YouTubeConnectionError):
+    def __init__(self, code, item):
+        super().__init__(code)
+        self.channel_id = item["id"]
+        snippet = item.get("snippet")
+        handle = snippet.get("customUrl") if isinstance(snippet, dict) else None
+        self.handle = handle if isinstance(handle, str) and re.fullmatch(r"@[\w.·-]{1,100}", handle) else ""
 
 
 class YouTubeClientStore(AIKeyStore):
@@ -118,6 +134,43 @@ def _setting(session: Any, key: str, value: str | None = None) -> str | None:
     return value
 
 
+def youtube_grant_expired(session, connection):
+    """Only a recorded refresh deadline together with unusable access requires consent."""
+    if not connection or connection.mode != MODE or connection.status != "connected":
+        return False
+    now = utcnow()
+    if not connection.expires_at or connection.expires_at > now + timedelta(seconds=30):
+        return False
+    deadline = _setting(session, f"youtube.refresh_end.{connection.account_id}")
+    return bool(deadline and datetime.fromisoformat(deadline) <= now)
+
+
+def _save_channel_profile(session, account, item):
+    snippet = item.get("snippet")
+    if not isinstance(snippet, dict):
+        return
+    title = snippet.get("title")
+    if isinstance(title, str) and 0 < len(title.strip()) <= 100 and all(c.isprintable() for c in title):
+        account.label = title.strip()
+        _setting(session, f"youtube.channel_title.{account.id}", account.label)
+    handle = snippet.get("customUrl")
+    # Legacy vanity URLs and channel titles are not verified handles.
+    if (isinstance(handle, str) and handle.startswith("@") and 1 < len(handle) <= 101
+            and all(c in "-_.·" or unicodedata.category(c)[0] in "LMN" for c in handle[1:])):
+        _setting(session, f"youtube.channel_handle.{account.id}", handle)
+    else:
+        old = session.get(AppSetting, f"youtube.channel_handle.{account.id}")
+        if old:
+            session.delete(old)
+
+
+def _retain_prior_connection(account, connection, operation):
+    if (operation and operation.operation == "youtube_reconnect" and operation.old_reference
+            and operation.old_reference == account.credential_ref):
+        connection.status = "connected"
+        account.status, account.api_ready = "connected", True
+
+
 def _digest(*values: object) -> str:
     return hashlib.sha256(json.dumps(values, separators=(",", ":")).encode()).hexdigest()
 
@@ -125,7 +178,13 @@ def _digest(*values: object) -> str:
 def _tokens(response: Any, previous: TokenBundle | None = None) -> tuple[TokenBundle, str | None]:
     """Apply the existing strict parser to the explicit two-scope desktop grant."""
     if response.status in {400, 401}:
-        raise YouTubeConnectionError("expired")
+        # Persist only a known classification, never provider text or credentials.
+        try:
+            error = _json_object(response.body).get("error")
+        except Exception:  # malformed provider errors remain a generic rejection
+            error = None
+        code = {"invalid_grant": "expired", "invalid_client": "invalid_client"}.get(error, "token_rejected") if isinstance(error, str) else "token_rejected"
+        raise YouTubeConnectionError(code)
     if response.status == 403:
         raise YouTubeConnectionError("permission_denied")
     GoogleOAuthProtocol._response_status(response)
@@ -173,7 +232,7 @@ class YouTubeConnectionService:
         self._listeners: dict[int, Any] = {}
         self._workers: dict[int, threading.Thread] = {}
         # Authorization URLs contain state. Keep them only in memory, never in status/DB/logs.
-        self._authorization_links: dict[int, tuple[int, SecretStr, float]] = {}
+        self._authorization_links: dict[int, tuple[int, SecretStr, float, bool]] = {}
         self._lock = threading.RLock()
 
     def save_client(self, raw_json: str) -> None:
@@ -204,31 +263,43 @@ class YouTubeConnectionService:
             rows = session.execute(select(PlatformAccount, OAuthConnection).join(
                 OAuthConnection, PlatformAccount.id == OAuthConnection.account_id,
             ).where(PlatformAccount.platform == "youtube", OAuthConnection.mode == MODE)).all()
-            return [{
-                "id": account.id, "label": account.label,
-                "channel_id": _setting(session, f"youtube.channel.{account.id}"),
-                "status": connection.status, "ready": account.api_ready and connection.status == "connected",
-                "error_code": connection.error_code,
-                "message": _MESSAGES.get(connection.error_code, "Google 인증이 연결되었습니다."
-                                        if connection.status == "connected" else "계정 연결을 확인해 주세요."),
-                "expires_at": connection.expires_at,
-                "refresh_needed": bool(connection.expires_at and connection.expires_at <= utcnow()),
-            } for account, connection in rows]
+            result = []
+            for account, connection in rows:
+                expired = youtube_grant_expired(session, connection)
+                status = "error" if expired else connection.status
+                error = "expired" if expired else connection.error_code
+                result.append({
+                    "id": account.id, "label": account.label,
+                    "channel_id": _setting(session, f"youtube.channel.{account.id}"),
+                    "channel_title": _setting(session, f"youtube.channel_title.{account.id}"),
+                    "channel_handle": _setting(session, f"youtube.channel_handle.{account.id}"),
+                    "requested_channel": _setting(session, f"youtube.requested.{account.id}"),
+                    "returned_channel": _setting(session, f"youtube.returned.{account.id}"),
+                    "status": status, "ready": account.api_ready and status == "connected",
+                    "error_code": error,
+                    "message": _MESSAGES.get(error, "Google 인증이 연결되었습니다."
+                                            if connection.status == "connected" else "계정 연결을 확인해 주세요."),
+                    "expires_at": connection.expires_at,
+                    "refresh_needed": bool(connection.expires_at and connection.expires_at <= utcnow()),
+                })
+            return result
 
     def status(self) -> dict:
         client = self.client_store.status()
         accounts = self.accounts()
         return {"client_configured": bool(client["configured"]),
+                "guest_login": callable(getattr(self.browser, "open_guest", None)),
                 "storage_supported": bool(client["storage_supported"]),
                 "pending": any(row["status"] in _PENDING for row in accounts), "accounts": accounts}
 
-    def _start_record(self, account_id: int | None, client: DesktopClientConfig) -> tuple[int, str, int]:
+    def _start_record(self, account_id: int | None, client: DesktopClientConfig, target: str = "") -> tuple[int, str, int]:
         with self.sessions() as session:
             session.connection().exec_driver_sql("BEGIN IMMEDIATE")
             if session.scalar(select(OAuthConnection.account_id).where(
                 OAuthConnection.mode == MODE, OAuthConnection.status.in_(_PENDING),
             ).limit(1)) is not None:
                 raise YouTubeConnectionError("pending")
+            operation_kind = "youtube_connect"
             if account_id is None:
                 account = PlatformAccount(platform="youtube", label="YouTube 연결 중", account_type="youtube_channel")
                 session.add(account)
@@ -241,7 +312,16 @@ class YouTubeConnectionService:
                 connection = session.get(OAuthConnection, account_id)
                 if not account or account.platform != "youtube" or not connection or connection.mode != MODE:
                     raise YouTubeConnectionError("not_connected")
+                if (connection.status == "connected" and account.api_ready and account.credential_ref
+                        and _setting(session, f"youtube.client.{account_id}") == client.client_id
+                        and not youtube_grant_expired(session, connection)):
+                    operation_kind = "youtube_reconnect"
                 connection.revision += 1
+            if target:
+                _setting(session, f"youtube.requested.{account_id}", target)
+            returned = session.get(AppSetting, f"youtube.returned.{account_id}")
+            if returned:
+                session.delete(returned)
             account.status, account.api_ready = "connecting", False
             connection.status, connection.error_code = "authorizing", None
             connection.updated_at = utcnow()
@@ -249,18 +329,26 @@ class YouTubeConnectionService:
             operation_id = uuid4().hex
             session.add(OAuthLifecycleOperation(
                 id=operation_id, account_id=account_id, account_key=f"youtube:{account_id}",
-                identity_digest=_digest("pending", client.client_id, account_id), operation="youtube_connect",
+                identity_digest=_digest("pending", client.client_id, account_id), operation=operation_kind,
                 expected_revision=revision, old_reference=account.credential_ref, status="youtube_pending",
             ))
             session.commit()
             return account_id, operation_id, revision
 
-    def begin(self, *, consent: bool = False, account_id: int | None = None) -> int:
+    def begin(self, *, consent: bool = False, account_id: int | None = None,
+              expected_channel_id: str = "", login_hint: str = "", guest_login: bool = False) -> int:
         if consent is not True:
             raise YouTubeConnectionError("consent_required")
+        if (expected_channel_id and not re.fullmatch(r"UC[A-Za-z0-9_-]{22}", expected_channel_id)
+                or login_hint and (not expected_channel_id or len(login_hint) > 254
+                                   or not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", login_hint))):
+            raise YouTubeConnectionError("invalid_target")
+        opener = getattr(self.browser, "open_guest", None) if guest_login else self.browser.open
+        if not callable(opener):
+            raise YouTubeConnectionError("connection_failed")
         client = self._client()
         with self._lock:
-            account_id, operation_id, revision = self._start_record(account_id, client)
+            account_id, operation_id, revision = self._start_record(account_id, client, expected_channel_id)
             listener = self.listener_factory()
             self._listeners[account_id] = listener
             try:
@@ -272,11 +360,12 @@ class YouTubeConnectionService:
                         "response_type": "code", "scope": " ".join(IDENTITY_LINK_SCOPES),
                         "state": launch.request.state.get_secret_value(),
                         "code_challenge": launch.request.code_challenge, "code_challenge_method": "S256",
-                        "access_type": "offline", "prompt": "consent",
+                        "access_type": "offline", "prompt": "consent" if login_hint else "select_account consent",
+                        **({"login_hint": login_hint} if login_hint else {}),
                     })
-                    self._authorization_links[account_id] = (revision, SecretStr(url), deadline)
+                    self._authorization_links[account_id] = (revision, SecretStr(url), deadline, guest_login)
                     try:
-                        self.browser.open(SecretStr(url))
+                        opener(SecretStr(url))
                     except BrowserLaunchError:
                         # A validated URL remains usable manually on this PC until callback expiry.
                         pass
@@ -297,7 +386,7 @@ class YouTubeConnectionService:
             saved = self._authorization_links.get(account_id)
             if saved is None:
                 raise YouTubeConnectionError("expired")
-            revision, url, deadline = saved
+            revision, url, deadline, _ = saved
             with self.sessions() as session:
                 connection = session.get(OAuthConnection, account_id)
                 if (deadline <= monotonic() or account_id not in self._listeners
@@ -311,7 +400,10 @@ class YouTubeConnectionService:
         with self._lock:
             url, _ = self.authorization_link(account_id)
             with youtube_operation(consent=True):
-                self.browser.open(url)
+                if self._authorization_links[account_id][3]:
+                    self.browser.open_guest(url)
+                else:
+                    self.browser.open(url)
 
     def _complete(self, account_id: int, operation_id: str, revision: int, client: DesktopClientConfig,
                   listener: Any) -> None:
@@ -337,8 +429,8 @@ class YouTubeConnectionService:
                     "redirect_uri": callback.redirect_uri, "grant_type": "authorization_code",
                 })
                 bundle, refresh_deadline = _tokens(response)
-                channel = _channel_response(self.identity.get_channels(bundle.access_token))
-                self._commit(account_id, operation_id, revision, client, bundle, channel, refresh_deadline)
+                item = _channel_item(self.identity.get_channels(bundle.access_token))
+                self._commit(account_id, operation_id, revision, client, bundle, item, refresh_deadline)
         except Exception as error:  # noqa: BLE001 - never print token transport errors from a worker
             self._fail(account_id, operation_id, revision, error)
         finally:
@@ -349,7 +441,8 @@ class YouTubeConnectionService:
                     self._listeners.pop(account_id, None)
 
     def _commit(self, account_id: int, operation_id: str, revision: int, client: DesktopClientConfig,
-                bundle: TokenBundle, channel: str, refresh_deadline: str | None) -> None:
+                bundle: TokenBundle, item: dict, refresh_deadline: str | None) -> None:
+        channel = item["id"]
         account_key = f"youtube:{account_id}"
         identity = _digest("youtube", account_key, client.client_id, channel, IDENTITY_LINK_SCOPES)
         channel_digest = _digest("youtube", client.client_id, channel)
@@ -364,12 +457,19 @@ class YouTubeConnectionService:
                 raise YouTubeConnectionError("outcome_unknown")
             if binding and _setting(session, f"youtube.channel.{account_id}") != channel:
                 raise YouTubeConnectionError("identity_mismatch")
+            requested = _setting(session, f"youtube.requested.{account_id}")
+            if requested and channel != requested:
+                raise ChannelSelectionError("target_mismatch", item)
             other = session.scalar(select(OAuthIdentityBinding.account_id).where(
                 OAuthIdentityBinding.channel_binding_digest == channel_digest,
                 OAuthIdentityBinding.account_id != account_id,
             ))
-            if other is not None:
-                raise YouTubeConnectionError("identity_mismatch")
+            existing_channel = session.scalar(select(AppSetting.key).where(
+                AppSetting.key.like("youtube.channel.%"), AppSetting.value == channel,
+                AppSetting.key != f"youtube.channel.{account_id}",
+            ).limit(1))
+            if other is not None or existing_channel is not None:
+                raise ChannelSelectionError("already_connected", item)
             operation.new_reference, operation.identity_digest = reference, identity
             operation.status, operation.updated_at = "youtube_writing", utcnow()
         self.vault.write_reserved(account_key, identity, reference, bundle, operation_id=operation_id)
@@ -388,7 +488,9 @@ class YouTubeConnectionService:
             binding.identity_digest, binding.grant_fingerprint = identity, grant_fingerprint(bundle)
             binding.channel_binding_digest = channel_digest
             account.credential_ref, account.api_ready, account.status = reference, True, "connected"
-            account.label, account.scopes, account.connected_at = f"YouTube · {channel}", list(bundle.scopes), utcnow()
+            account.label = _setting(session, f"youtube.channel_title.{account_id}") or f"YouTube · {channel}"
+            _save_channel_profile(session, account, item)
+            account.scopes, account.connected_at = list(bundle.scopes), utcnow()
             connection.status, connection.error_code = "connected", None
             connection.expires_at, connection.updated_at = bundle.expires_at, utcnow()
             operation.status, operation.updated_at = "youtube_completed", utcnow()
@@ -396,6 +498,10 @@ class YouTubeConnectionService:
             _setting(session, f"youtube.client.{account_id}", client.client_id)
             if refresh_deadline:
                 _setting(session, f"youtube.refresh_end.{account_id}", refresh_deadline)
+            elif operation.operation in {"youtube_connect","youtube_reconnect"}:
+                previous = session.get(AppSetting, f"youtube.refresh_end.{account_id}")
+                if previous:
+                    session.delete(previous)
 
     def _fail(self, account_id: int, operation_id: str, revision: int, error: Exception) -> None:
         code = getattr(error, "code", "connection_failed")
@@ -425,7 +531,7 @@ class YouTubeConnectionService:
                 return
             if operation and operation.status == "youtube_writing":
                 code = "outcome_unknown"
-            if connection.status in {"cancelled", "unknown"}:
+            if connection.status in {"cancelled", "unknown"} or (operation and operation.status not in {"youtube_pending","youtube_writing"}):
                 return
             if isinstance(error, CallbackError):
                 session.add(AuditLog(level="warning", event="youtube_callback_rejected", message=json.dumps({
@@ -436,11 +542,15 @@ class YouTubeConnectionService:
                     "last_rejected_request": observed_rejection if callback_reason is None else None,
                     "observation": error.safe_observation(),
                 }, separators=(",", ":"))))
+            if isinstance(error, ChannelSelectionError):
+                returned = " · ".join(x for x in (error.handle, error.channel_id) if x)
+                _setting(session, f"youtube.returned.{account_id}", returned)
             status = "unknown" if code == "outcome_unknown" else "cancelled" if code == "cancelled" else "error"
             connection.status, connection.error_code, connection.updated_at = status, code, utcnow()
             account.api_ready, account.status = False, "not_connected"
             if operation:
                 operation.status, operation.updated_at = f"youtube_{status}", utcnow()
+                _retain_prior_connection(account,connection,operation)
 
     def cancel(self, account_id: int) -> None:
         with self._lock:
@@ -463,14 +573,21 @@ class YouTubeConnectionService:
                     OAuthLifecycleOperation.status.in_(("youtube_pending", "youtube_writing")),
                 )):
                     operation.status, operation.updated_at = f"youtube_{status}", utcnow()
+                    _retain_prior_connection(account,connection,operation)
 
     def access_for_upload(self, account_id: int, *, consent: bool = False) -> tuple[TokenBundle, str]:
         if consent is not True:
             raise YouTubeConnectionError("consent_required")
         with self._lock:
-            return self._access_for_upload(account_id)
+            return self._access(account_id)
 
-    def _access_for_upload(self, account_id: int) -> tuple[TokenBundle, str]:
+    def refresh_profile(self, account_id: int, *, consent: bool = False) -> None:
+        if consent is not True:
+            raise YouTubeConnectionError("consent_required")
+        with self._lock:
+            self._access(account_id, lookup_profile=True)
+
+    def _access(self, account_id: int, *, lookup_profile: bool = False) -> tuple[TokenBundle, str]:
         client = self._client()
         with youtube_operation(consent=True):
             with self.sessions() as session:
@@ -491,8 +608,20 @@ class YouTubeConnectionService:
             if grant_fingerprint(bundle) != fingerprint or tuple(bundle.scopes) != IDENTITY_LINK_SCOPES:
                 raise YouTubeConnectionError("not_connected")
             if bundle.expires_at > utcnow() + timedelta(seconds=30):
+                if lookup_profile:
+                    item = _channel_item(self.identity.get_channels(bundle.access_token))
+                    if item["id"] != channel:
+                        raise YouTubeConnectionError("identity_mismatch")
+                    with self.sessions.begin() as session:
+                        session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+                        account = session.get(PlatformAccount, account_id)
+                        current = session.get(OAuthConnection, account_id)
+                        if (not current or current.status != "connected" or current.revision != revision
+                                or not account or account.credential_ref != reference):
+                            raise YouTubeConnectionError("pending")
+                        _save_channel_profile(session, account, item)
                 return bundle, channel
-            if deadline and deadline <= utcnow().isoformat():
+            if deadline and datetime.fromisoformat(deadline) <= utcnow():
                 raise YouTubeConnectionError("expired")
             if bundle.refresh_token is None:
                 raise YouTubeConnectionError("expired")
@@ -516,10 +645,10 @@ class YouTubeConnectionService:
                     "refresh_token": bundle.refresh_token.get_secret_value(), "grant_type": "refresh_token",
                 })
                 replacement, refresh_deadline = _tokens(response, previous=bundle)
-                confirmed = _channel_response(self.identity.get_channels(replacement.access_token))
-                if confirmed != channel:
+                item = _channel_item(self.identity.get_channels(replacement.access_token))
+                if item["id"] != channel:
                     raise YouTubeConnectionError("identity_mismatch")
-                self._commit(account_id, operation_id, revision, client, replacement, channel, refresh_deadline)
+                self._commit(account_id, operation_id, revision, client, replacement, item, refresh_deadline)
                 return replacement, channel
             except Exception as error:  # noqa: BLE001 - retain an uncertain refresh without retry
                 self._fail(account_id, operation_id, revision, error)
@@ -535,6 +664,12 @@ class YouTubeConnectionService:
                 connection.status, connection.error_code, connection.updated_at = "unknown", "outcome_unknown", utcnow()
                 account = session.get(PlatformAccount, connection.account_id)
                 account.api_ready, account.status = False, "not_connected"
+                previous = session.scalar(select(OAuthLifecycleOperation).where(
+                    OAuthLifecycleOperation.account_id == connection.account_id,
+                    OAuthLifecycleOperation.expected_revision == connection.revision,
+                    OAuthLifecycleOperation.status.in_(("youtube_pending","youtube_writing")),
+                ))
+                _retain_prior_connection(account,connection,previous)
                 count += 1
             session.execute(update(OAuthLifecycleOperation).where(
                 OAuthLifecycleOperation.status.in_(("youtube_pending", "youtube_writing")),

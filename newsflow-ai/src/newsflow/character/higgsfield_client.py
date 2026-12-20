@@ -77,6 +77,53 @@ def amount(value):
         raise CharacterError('budget') from None
 
 
+def described_rates(response, contract):
+    """Parse every USD position only when the complete pricing formula is recognized."""
+    if (not isinstance(response, dict) or response.get('type') != 'description'
+            or response.get('currency', 'USD') != 'USD'
+            or set(response) - {'type', 'pricing_description', 'currency', 'usd'}
+            or response.get('usd') is not None):
+        raise CharacterError('budget')
+    description = response.get('pricing_description')
+    if not isinstance(description, str) or len(description) > 2500:
+        raise CharacterError('budget')
+    pattern = re.escape(' '.join(contract.split())).replace('RATE', r'([0-9]{1,3}(?:\.[0-9]{1,8})?)')
+    matched = re.fullmatch(pattern, ' '.join(description.split()))
+    if not matched:
+        raise CharacterError('budget')
+    return [amount(rate) for rate in matched.groups()]
+
+
+def seedance_reference_quote(response, payload):
+    contract = (
+        "Standard self-serve rates in USD per second of generated video. "
+        "- Without video input: 480p: $RATE; 720p: $RATE; 1080p: $RATE; 4K: $RATE. "
+        "- With video input: 480p: $RATE; 720p: $RATE; 1080p: $RATE; 4K: $RATE. "
+        "Total price = selected rate × output duration in seconds. "
+        "Input video duration is not added to the billed duration. "
+        "Image or audio references alone use the rate without video input."
+    )
+    seconds = payload.get('duration')
+    tiers = ('480p', '720p', '1080p', '4k')
+    tier = payload.get('resolution')
+    if (type(seconds) is not int or not 4 <= seconds <= 15 or tier not in tiers
+            or type(payload.get('generate_audio')) is not bool
+            or set(payload) - {'duration','prompt','generate_audio','image_urls','video_urls',
+                               'audio_urls','resolution','aspect_ratio'}
+            or not (payload.get('image_urls') or payload.get('video_urls'))):
+        raise CharacterError('budget')
+    for field, maximum in (('image_urls', 9), ('video_urls', 3), ('audio_urls', 3)):
+        if field in payload:
+            refs = payload[field]
+            if not isinstance(refs, list) or not 1 <= len(refs) <= maximum:
+                raise CharacterError('budget')
+            if not all(isinstance(ref, str) and ref.startswith('https://') for ref in refs):
+                raise CharacterError('budget')
+    rates = described_rates(response, contract)
+    offset = len(tiers) if payload.get('video_urls') else 0
+    return str(amount(rates[offset + tiers.index(tier)] * seconds))
+
+
 def reference_bytes(path: Path) -> bytes:
     try:
         if path.is_symlink() or not 1 <= path.stat().st_size <= 10*1024*1024:
@@ -129,11 +176,13 @@ class HiggsfieldVideoClient(HiggsfieldProvider):
         return data
 
     def upload_reference(self, path: Path) -> str:
-        raw = reference_bytes(path)
-        data = self._safe_call('POST', '/files/generate-upload-url', {'content_type': 'image/png'})
+        return self._upload_media(reference_bytes(path), 'image/png')
+
+    def _upload_media(self, raw, content_type):
+        data = self._safe_call('POST', '/files/generate-upload-url', {'content_type': content_type})
         upload, public = safe_url(data.get('upload_url')), safe_url(data.get('public_url'))
         headers = data.get('upload_headers')
-        if not isinstance(headers, dict) or headers.get('Content-Type') != 'image/png':
+        if not isinstance(headers, dict) or headers.get('Content-Type') != content_type:
             raise ProviderResponseError()
         # Forward signed storage requirements, never provider authorization/cookies/Host.
         for k, v in headers.items():
@@ -159,7 +208,9 @@ class HiggsfieldVideoClient(HiggsfieldProvider):
 
     def estimate(self, payload) -> str:
         result = self._safe_call('POST', '/estimate/'+MODEL, payload)
-        return str(amount(result.get('usd')))
+        if result.get('usd') is not None:
+            return str(amount(result['usd']))
+        return seedance_reference_quote(result, payload)
 
     def submit_scene(self, payload, idem_key):
         validate_scene_key(idem_key)

@@ -21,6 +21,9 @@ INSTRUCTION = (
     "Assign the same label only to articles about the same event. "
     "comparisons has exactly one entry per used label: group_id, reason, uncertainties. "
     "ranking uses group_id instead of article_ids and contains the top requested groups. "
+    "Each ranking group_id MUST be an existing label used by both article_groups and comparisons; "
+    "the three ranking labels MUST be distinct. Before returning, check each ranking label is present "
+    "in both arrays and that no two ranked items point to the same group. "
     "This wire format replaces the comparisons/article_ids representation in the evidence instructions; "
     "the app reconstructs article_ids from your complete assignment array. "
     "Never return article_ids in this wire format. "
@@ -30,6 +33,11 @@ INSTRUCTION = (
     "The app computes totals from your component points and sorts only your selected candidates; "
     "it never substitutes candidates or invents component points. Ties keep your response order. "
     "Do not repeat numeric scores or ranking positions in prose. "
+    "For each ranked group separately, check every numeric claim in its reason, summary, "
+    "feed title and description against the titles and summaries of articles assigned to that exact group. "
+    "Never borrow a number from another group, a score, rank, timestamp or article ID. "
+    "If the exact source and meaning cannot be verified for a numeric claim, omit the entire claim; "
+    "do not merely delete or change the number. Other supplied, nonnumeric facts remain useful. "
     "All numeric grounding, scoring and source rules still apply."
 )
 

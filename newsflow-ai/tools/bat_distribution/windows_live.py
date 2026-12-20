@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import secrets
 import sys
 import threading
@@ -40,9 +41,6 @@ def load_config(root):
     layout = json.loads((root / 'app/layout.json').read_bytes())
     if layout.get('liveStartStopConnected') is not True:
         raise Blocked('live-start-stop-not-provisioned')
-    if layout.get('portableFirstRun') is True:
-        from .portable import load_portable
-        return load_portable(root, layout)
     if layout.get('operatingProfile') == 'restored-local-operation':
         from .operation import load_operating
         return load_operating(root, layout)
@@ -88,12 +86,15 @@ def bootstrap(config):
 
 
 def _atomic(path, data):
-    temporary = path.with_suffix(path.suffix + '.new')
-    with temporary.open('x', encoding='utf-8') as stream:
-        json.dump(data, stream, ensure_ascii=False)
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.replace(temporary, path)
+    temporary = path.with_name(path.name + '.' + secrets.token_hex(12) + '.new')
+    try:
+        with temporary.open('x', encoding='utf-8') as stream:
+            json.dump(data, stream, ensure_ascii=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def _read_session(profile):
@@ -106,9 +107,6 @@ def _read_session(profile):
 
 
 def _profile(config, create):
-    if config.profile_kind == 'portable-local-operation':
-        from .portable import prepare_profile
-        return prepare_profile(config, create)
     from newsflow.distribution.windows_profile import current_sid, private_directory
     import win32security
     if not config.profile.exists() and not create:
@@ -171,17 +169,76 @@ class WindowsStart:
         private_directory(path)
 
     def reserve_exclusive(self, host, port):
-        from newsflow.runtime import reserve_socket, PortInUseError
+        from newsflow.runtime import PortInUseError, reserve_socket
         class Lease:
             def __init__(self):
                 self.host, self.port = host, port
                 try:
                     self.socket = reserve_socket(host, port)
-                except PortInUseError:
-                    raise OSError('fixed-loopback-port-in-use') from None
+                except PortInUseError as error:
+                    raise OSError('fixed-loopback-port-in-use') from error
             def close(self):
                 self.socket.close()
         return Lease()
+
+
+def _recorded_process(plan):
+    """Return this installation's live identity, or None for a demonstrably old PID."""
+    from datetime import datetime
+    import pywintypes
+    import win32api
+    import win32process
+    record = _read_session(plan.profile)
+    if (record.owner_sid != plan.owner_sid or record.installation_id != plan.installation_id
+            or ordinary_absolute(record.executable) != plan.program / 'app/runtime/python.exe'
+            or type(record.pid) is not int or record.pid <= 0
+            or not isinstance(record.creation_id, str) or not record.creation_id
+            or not re.fullmatch('[0-9a-f]{64}', record.session_nonce)):
+        raise Blocked('not-owned-session')
+    recorded_time = datetime.fromisoformat(record.creation_id)
+    if recorded_time.tzinfo is None:
+        raise Blocked('invalid-process-creation-time')
+    try:
+        handle = win32api.OpenProcess(0x1000, False, record.pid)
+    except pywintypes.error as error:
+        if error.winerror == 87:  # ERROR_INVALID_PARAMETER: this PID no longer exists.
+            return None
+        raise
+    try:
+        created = win32process.GetProcessTimes(handle)['CreationTime']
+        if created != recorded_time:
+            return None
+        if _identity(handle, record.pid, record.installation_id, record.session_nonce) != record:
+            raise Blocked('process-identity-changed')
+        return record
+    finally:
+        handle.Close()
+
+
+def _archive_ended_session(plan, marker):
+    # Called only while holding the exclusive port and the private profile lock.
+    if _recorded_process(plan) is not None:
+        raise Blocked('owned-session-still-running')
+    backup = ordinary_absolute(plan.profile / 'bat-session.previous.private.json')
+    os.replace(marker, backup)
+
+
+def _window_event_name(identity):
+    return 'Local\\NewsFlow.Window.' + identity.installation_id + '.' + identity.session_nonce
+
+
+def _request_existing_window(plan):
+    import win32con
+    import win32event
+    record = _recorded_process(plan)
+    if record is None:
+        raise Blocked('port-unavailable-no-fallback')
+    # Only the running launcher owns this per-session native event.
+    event = win32event.OpenEvent(win32con.EVENT_MODIFY_STATE, False, _window_event_name(record))
+    try:
+        win32event.SetEvent(event)
+    finally:
+        event.Close()
 
 
 class SyntheticRequests:
@@ -378,7 +435,6 @@ def active_character_trial_policy(config, policy):
     return policy
 
 
-
 def character_story_policy(config):
     """Optional separate story-only approval; never revive a prior paid trial."""
     if config.profile_kind != 'restored-local-operation':
@@ -413,7 +469,16 @@ def start(config, plan):
     from newsflow.config import Settings
     from newsflow.distribution.local_access import LaunchSession, LocalAccess
     import win32api
-    lease = prepare_start(plan, WindowsStart())
+    import win32event
+    operating = config.profile_kind in {'restored-local-operation', 'portable-local-operation'}
+    try:
+        lease = prepare_start(plan, WindowsStart())
+    except Blocked as error:
+        if str(error) != 'port-unavailable-no-fallback' or not (operating and config.open_browser):
+            raise
+        _request_existing_window(plan)
+        print('Existing NewsFlow session requested to reopen its window.', flush=True)
+        return 0
     marker = config.profile / 'bat-session.private.json'
     bootstrap_file = config.profile / 'browser-launch.private.json'
     clean = False
@@ -421,7 +486,9 @@ def start(config, plan):
     try:
         with FileLock(str(config.profile / 'desktop.lock')).acquire(timeout=0):
             if marker.exists():
-                raise Blocked('owned-session-unresolved-no-retry')
+                if not operating:
+                    raise Blocked('owned-session-unresolved-no-retry')
+                _archive_ended_session(plan, marker)
             trial_policy = active_character_trial_policy(config, character_trial_policy(config))
             trial_unknowns = character_trial_unknowns(config) if trial_policy is not None else None
             story_policy = character_story_policy(config)
@@ -431,12 +498,11 @@ def start(config, plan):
                 raise Blocked('character-overlapping-approvals')
             character_native_factory = None
             if config.profile_kind in {'restored-local-operation', 'portable-local-operation'}:
-                # Capture before the global deny factory. Normal key saving gets
-                # protect-only authority; the trial retains its separate scope.
+                # Normal key registration may protect only its own credential.
                 from newsflow.oauth.vault import _DPAPI
                 character_native_factory = _DPAPI
             credential_boundary = None
-            if config.profile_kind in {'restored-private-validation', 'restored-local-operation', 'portable-local-operation'}:
+            if config.profile_kind in {'restored-private-validation', 'restored-local-operation'}:
                 from .restored_install import disable_credential_decryption
                 credential_boundary = disable_credential_decryption()
             from newsflow.main import create_app
@@ -447,11 +513,14 @@ def start(config, plan):
             app = create_app(Settings(data_dir=config.profile, host='127.0.0.1', port=config.port), adapter=adapter, automatic_start=True,
                              character_ffmpeg=config.program/'tools/ffmpeg.exe',
                              character_ffprobe=config.program/'tools/ffprobe.exe')
+            app.state.video.engine.ffmpeg = config.program / 'tools/ffmpeg.exe'
+            app.state.video.engine.ffprobe = config.program / 'tools/ffprobe.exe'
             from .data_location import install as install_data_location
             install_data_location(app,config)
-            # No automatic scheduling in validation or newly adopted local operation.
-            # Existing reservations/history stay intact; no product scheduler change.
-            app.state.scheduler.start = lambda: None
+            # The explicit operating profile can run enabled local reservations.
+            # Validation and synthetic profiles never acquire a live scheduler.
+            if config.profile_kind not in {'restored-local-operation', 'portable-local-operation'}:
+                app.state.scheduler.start = lambda: None
             app.state.publishing_calendar.start = lambda: None
             character_trial = None
             if trial_policy is not None:
@@ -499,6 +568,7 @@ def start(config, plan):
             news_analysis_access = None
             feed_image_access = None
             studio_image_access = None
+            precision_access = None
             character_authoring = None
             if manual_enabled and trial_policy is None:
                 from .character_authoring import install as install_character_authoring
@@ -511,6 +581,33 @@ def start(config, plan):
                 feed_image_access = install_feed_image_access(app, config.profile, character_native_factory)
                 from .studio_image_access import install as install_studio_image_access
                 studio_image_access = install_studio_image_access(app, config.profile, character_native_factory)
+                from .scheduled_trend_video_authority import ScheduledTrendVideo
+                app.state.trend_image_video_access = ScheduledTrendVideo(app, config.profile, character_native_factory)
+                from .precision_access import install as install_precision_access
+                precision_access = install_precision_access(app, config.profile, character_native_factory)
+                from .scheduled_news_image_adapter import NewsImageAdapter
+                from .scheduled_news_shorts_adapter import NewsShortsAdapter
+                from .scheduled_character_adapter import CharacterAdapter
+                from .scheduled_trend_adapter import create_trend_adapter
+                from .scheduled_youtube_discovery import ScheduledYouTubeDiscovery
+                def scheduled_content_factory(run_id):
+                    from newsflow.db.models import ScheduledRun
+                    with app.state.sessions() as session:
+                        row = session.get(ScheduledRun, run_id)
+                        if isinstance(row.options.get('character_authorization'), dict):
+                            policy = dict(row.options['character_authorization'])
+                            return CharacterAdapter(app, run_id, policy)
+                        policy = dict(row.options['content_authorization'])
+                    if policy.get('mode') == 'news_shorts':
+                        return NewsShortsAdapter(app, news_analysis_access, app.state.news_video_access, run_id, policy)
+                    if policy.get('mode') == 'trend_shorts':
+                        owner = getattr(app.state, 'trend_youtube_access', None)
+                        if owner is None:
+                            raise ValueError('유튜브 검색 연결을 확인하세요.')
+                        return create_trend_adapter(app, app.state.news_video_access, run_id, policy,
+                                                    ScheduledYouTubeDiscovery(app, run_id, owner))
+                    return NewsImageAdapter(app, news_analysis_access, feed_image_access, run_id, policy)
+                app.state.scheduler.content_factory = scheduled_content_factory
             import uvicorn
             session = LaunchSession(config.port)
             nonce = secrets.token_hex(32)
@@ -524,12 +621,13 @@ def start(config, plan):
             if config.profile_kind == 'restored-private-validation':
                 from .restored_install import RestoredRequests
                 request_boundary = RestoredRequests(LocalAccess(app, session))
-            elif config.profile_kind in {'restored-local-operation', 'portable-local-operation'}:
+            elif config.profile_kind == 'restored-local-operation':
                 from .operation import OperatingRequests
                 authenticated_app = LocalAccess(app, session)
                 request_boundary = OperatingRequests(authenticated_app)
                 from .youtube_access import install as install_youtube_connection
                 youtube_connection = install_youtube_connection(app, config.profile, character_native_factory)
+                app.state.trend_youtube_access = youtube_connection
                 request_boundary = youtube_connection.wrap(request_boundary, authenticated_app)
                 from .meta_access import MetaRequests
                 meta_enabled = json.loads((config.program / 'app/layout.json').read_bytes()).get('metaPublishingConnected') is True
@@ -540,6 +638,12 @@ def start(config, plan):
                 app.state.meta_local_bridge_factory = lambda: QuickTunnel(
                     config.program / 'tools/cloudflared.exe', local_bridge_sha)
                 request_boundary = MetaRequests(request_boundary, authenticated_app, enabled=meta_enabled)
+                from . import tiktok_studio
+                tiktok_studio.install(app, character_native_factory)
+                request_boundary = tiktok_studio.wrap(request_boundary, authenticated_app)
+                from . import image_video_delivery
+                image_video_delivery.install(app, youtube_connection)
+                request_boundary = image_video_delivery.wrap(request_boundary, authenticated_app)
                 from .registered_rss import install as install_registered_rss
                 registered_rss = install_registered_rss(app)
                 request_boundary = registered_rss.wrap(request_boundary, authenticated_app)
@@ -569,12 +673,22 @@ def start(config, plan):
                     request_boundary = feed_image_access.wrap(request_boundary, authenticated_app)
                 if studio_image_access is not None:
                     request_boundary = studio_image_access.wrap(request_boundary, authenticated_app)
+                    from .character_studio_access import Access as CharacterStudioAccess
+                    character_studio = CharacterStudioAccess(app,config.profile,character_native_factory,studio_image_access)
+                    character_studio.bind()
+                    request_boundary = character_studio.wrap(request_boundary,authenticated_app)
+                if precision_access is not None:
+                    request_boundary = precision_access.wrap(request_boundary, authenticated_app)
                 if claude_connection_check is not None:
                     request_boundary = claude_connection_check.wrap(request_boundary, authenticated_app)
                 if provider_connection_check is not None:
                     request_boundary = provider_connection_check.wrap(request_boundary, authenticated_app)
                 if voice_catalog_access is not None:
                     request_boundary = voice_catalog_access.wrap(request_boundary, authenticated_app)
+                from .news_video_access import install as install_news_video_access
+                news_video_access = install_news_video_access(app, config.profile, character_native_factory)
+                app.state.news_video_access = news_video_access
+                request_boundary = news_video_access.wrap(request_boundary, authenticated_app)
             elif config.profile_kind == 'synthetic-local-work':
                 from .local_work import LocalWorkRequests
                 request_boundary = LocalWorkRequests(LocalAccess(app, session))
@@ -586,6 +700,8 @@ def start(config, plan):
                                 lambda: setattr(server, 'should_exit', True),
                                 stop_notice=browser_stop_notice.stop_accepted)
             server.config.app = protected
+            window_event = (win32event.CreateEvent(None, False, False, _window_event_name(identity))
+                            if operating and config.open_browser else None)
             _atomic(marker, {'pid': identity.pid, 'creation_id': identity.creation_id,
                 'owner_sid': identity.owner_sid, 'executable': str(identity.executable),
                 'installation_id': identity.installation_id, 'session_nonce': identity.session_nonce})
@@ -599,6 +715,12 @@ def start(config, plan):
                         opened = open_chrome_session(session.launch_url())
                         _atomic(config.profile / 'browser-open-result.json',
                                 {'requested': True, 'accepted': opened, 'browser': 'chrome'})
+                    while window_event is not None and not server.should_exit:
+                        if win32event.WaitForSingleObject(window_event, 500) == win32event.WAIT_OBJECT_0:
+                            if not server.should_exit:
+                                opened = open_chrome_session(session.reopen_url())
+                                _atomic(config.profile / 'browser-open-result.json',
+                                        {'requested': True, 'accepted': opened, 'browser': 'chrome'})
             thread = threading.Thread(target=ready, daemon=True)
             thread.start()
             phase = 'serve'

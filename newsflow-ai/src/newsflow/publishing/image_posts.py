@@ -196,9 +196,6 @@ class ImagePostService:
         caption = f"{title}\n\n{body}\n\n{credits}"
         if hashtags:
             caption += "\n\n" + hashtags
-        if ai_disclosure == "disclose":
-            caption += ("\nAI 구성 뉴스 카드 · 실제 현장 사진 아님" if plan else
-                        "\nAI 생성 이미지 · 실제 현장 사진 아님")
         if len(caption) > 2200:
             raise PublishingError("출처·표시를 포함한 본문이 2200자를 넘습니다. 본문을 줄여 주세요.")
         raw = (card_artwork(title, body, publisher, plan) if plan else

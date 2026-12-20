@@ -11,7 +11,6 @@ from starlette.testclient import TestClient
 from newsflow.creation.catalog import DEFAULTS,IMAGE_MODELS,save_defaults
 from newsflow.creation.feed_budget import FeedBudget
 from newsflow.creation.feed_readiness import FeedReadiness
-from newsflow.creation.image_pricing import VALID_UNTIL
 from newsflow.intelligence.credentials import FakeCipher,AIKeyStore,CredentialError
 from newsflow.intelligence.provider_connections import ProviderConnections
 from newsflow.db.models import AppSetting,utcnow
@@ -77,7 +76,7 @@ def test_exact_scope_budget_three_images_and_usage_preserved(budget_setup):
     assert b.post('cost-review',{'revision':row.result['revision'],'limit':'1','quote_hash':row.options['costs']['quote']['hash'],'consent':'true'}).status_code==200
     assert len(b.calls)==3
 
-@pytest.mark.parametrize('bad',['no_approval','small_budget','wrong_hash','bad_csrf','bad_origin','no_consent','no_review','no_session','key_changed','model_changed','expired','rate_expired','tamper_content'])
+@pytest.mark.parametrize('bad',['no_approval','small_budget','wrong_hash','bad_csrf','bad_origin','no_consent','no_review','no_session','key_changed','model_changed','expired','before_rates','tamper_content'])
 def test_no_paid_submission_when_scope_or_budget_invalid(budget_setup,bad):
     b=budget_setup
     if bad!='no_approval':
@@ -88,7 +87,7 @@ def test_no_paid_submission_when_scope_or_budget_invalid(budget_setup,bad):
     if bad=='key_changed':b.store.save('different-synthetic-feed-key-12345678')
     if bad=='model_changed':save_defaults(b.service.sessions,'image',{**DEFAULTS['image'],'model':IMAGE_MODELS[1]})
     if bad=='expired':b.service.costs.clock=lambda:datetime.now(timezone.utc).timestamp()+3601
-    if bad=='rate_expired':b.service.costs.clock=lambda:VALID_UNTIL
+    if bad=='before_rates':b.service.costs.clock=lambda:datetime(2026,10,31,tzinfo=timezone.utc).timestamp()
     if bad=='tamper_content':
         row=b.service.get(b.id);result=deepcopy(row.result);result['items'][0]['content']['title']='changed';b.service._save(b.id,result)
     if bad=='no_session':b.client.cookies.clear()

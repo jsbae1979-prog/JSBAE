@@ -20,7 +20,11 @@ def test_json_draft_without_reference_preserves_security_and_no_generation(stand
     assert not x.calls
 
 def test_image_gallery_removal_restore_keeps_output_and_other_draft(standalone):
-    x=standalone;c=x.client;assert x.post().status_code==303
+    import time
+    from newsflow.creation.image_pricing import manual_quote
+    x=standalone;c=x.client
+    quote=manual_quote(x.studio,x.draft,now=time.time())
+    assert x.post(cost_fingerprint=quote['fingerprint']).status_code==303
     output=x.studio.output(x.draft);path=x.owner.generation.path(output.id);before=path.read_bytes()
     other=x.studio.create('다른 합성 이미지',DEFAULTS['image'])
     url='/api/studio/modules/images'

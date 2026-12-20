@@ -80,6 +80,14 @@ def retime_studio_story(story, settings):
 
 def generation_rows(job):
     """New quotes share one film setup and continue the preceding saved action."""
+    if job.get('precision'):
+        from .precision_video import validate
+        validate(job, job['script'])
+        # The approved still-image plan already carries each character and scene.
+        # Never reconstruct it with the fast single-character storyboard rules.
+        rows = job['prompts']
+        if len(rows) != len(job['precision']['images']): raise CharacterError('media')
+        return rows
     if job.get('direct_video'):
         from .direct_video import validate_plan, prompts as direct_prompts
         from .kling import check
@@ -149,22 +157,22 @@ class CharacterService:
         self.ffprobe = Path(ffprobe) if ffprobe is not None else None
         self.daily_limit_approval = None  # Compatibility hook for older trial installers; no daily execution gate.
 
-    def create_episode(self, topic, episode_limit, *, reference, settings, request_id, profile=None, reference_asset='', direct_video=False, direct_extension=False):
+    def create_episode(self, topic, episode_limit, *, reference, settings, request_id, profile=None, reference_asset='', direct_video=False, direct_extension=False, image_draft_id=None, background_music=False, music_prompt=''):
         from .episode_service import EpisodeFlow
         return EpisodeFlow(self).create(topic,episode_limit,reference=reference,settings=settings,
-            request_id=request_id,profile=profile,reference_asset=reference_asset,direct_video=direct_video,direct_extension=direct_extension)
+            request_id=request_id,profile=profile,reference_asset=reference_asset,direct_video=direct_video,direct_extension=direct_extension,image_draft_id=image_draft_id,background_music=background_music, music_prompt=music_prompt)
 
     def edit_episode(self, identifier, script, expected_hash):
         from .episode_service import EpisodeFlow
         return EpisodeFlow(self).edit(identifier,script,expected_hash)
 
-    def prepare_regeneration(self, identifier, position, *, consent=False):
+    def prepare_regeneration(self, identifier, position, *, consent=False, cost_confirmation_only=False):
         from .episode_regeneration import RegenerationFlow
-        return RegenerationFlow(self).prepare(identifier, position, consent=consent)
+        return RegenerationFlow(self).prepare(identifier, position, consent=consent, cost_confirmation_only=cost_confirmation_only)
 
-    def regenerate_scenes(self, identifier, *, consent=False, quote_hash=''):
+    def regenerate_scenes(self, identifier, *, consent=False, quote_hash='', cost_confirmation_only=False):
         from .episode_regeneration import RegenerationFlow
-        return RegenerationFlow(self).submit(identifier, consent=consent, quote_hash=quote_hash)
+        return RegenerationFlow(self).submit(identifier, consent=consent, quote_hash=quote_hash, cost_confirmation_only=cost_confirmation_only)
 
     def cancel_regeneration(self, identifier, *, quote_hash=''):
         from .episode_regeneration import RegenerationFlow
@@ -176,7 +184,7 @@ class CharacterService:
         if job.get('studio_selection'):
             from .kling import KlingClient, check
             if self.video_keys is None: raise CharacterError('provider')
-            return KlingClient(self.video_keys.key, check(job['studio_selection']))
+            return KlingClient(self.video_keys.key, check(job['studio_selection']), precise=bool(job.get('precision')))
         from newsflow.creation.catalog import check_snapshot
         chosen = check_snapshot(job['selection'], 'character')
         if chosen['credential_source'] == 'legacy_env':
@@ -231,7 +239,7 @@ class CharacterService:
     @staticmethod
     def plan_hash(job):
         return fingerprint({k:job[k] for k in ['topic','model','claude_model','character','script','prompts',
-                                               'episode_limit','day_limit','reference_sha256'] + (['selection'] if 'selection' in job else []) + (['studio_selection'] if 'studio_selection' in job else []) + (['continuity_policy'] if 'continuity_policy' in job else [])})
+                                               'episode_limit','day_limit','reference_sha256'] + (['selection'] if 'selection' in job else []) + (['studio_selection'] if 'studio_selection' in job else []) + (['continuity_policy'] if 'continuity_policy' in job else []) + (['precision'] if 'precision' in job else [])})
 
     def save(self, job):
         path = self.folder(job['id'])/'jobs.json'
@@ -252,6 +260,10 @@ class CharacterService:
                     raise
                 time.sleep(.025)
 
+
+        if job.get("state") == "completed" or (job.get("state") == "clips_review" and job.get("image_draft_id")):
+            from newsflow.studio.video_covers import schedule
+            schedule(self, job["id"])
 
     def lock(self):
         if self.root.is_symlink() or self.root.is_junction():
@@ -322,9 +334,11 @@ class CharacterService:
             folder.mkdir()
             (folder/'reference.png').write_bytes(raw)
             chosen=check(frozen)
+            from .reaction_audio import wants_quiet
             job={'id':identifier,'created_at':now().isoformat(),'state':'needs_script','topic':topic,
                  'model':chosen['video_model'],'claude_model':chosen['script_model'],
-                 'character':{**character_config(),'source':'user_reference','style_warn':styles()[chosen['style']]['warn']},'script':None,
+                 'character':{**character_config(),'source':'user_reference','style_warn':styles()[chosen['style']]['warn'],
+                              'audible_reactions':not wants_quiet(topic)},'script':None,
                  'reference_sha256':digest(folder/'reference.png'),'episode_limit':str(per),'day_limit':str(daily),
                  'events':[],'scenes':[],'reported_billed_usd':None,'duration':chosen['duration'],
                  'made_for_kids':None,'studio_selection':frozen,
@@ -421,6 +435,8 @@ class CharacterService:
                  'scenes':[],'reported_billed_usd':None,'duration':chosen['duration'],
                  'made_for_kids':source.get('made_for_kids'),'studio_selection':frozen,
                  'studio_request_id':request_id,'studio_body_hash':body_hash,'reused_story':provenance}
+            from .reaction_audio import wants_quiet
+            job['character']['audible_reactions'] = not wants_quiet(job['topic'])
             job['prompts']=studio_prompts(revised,chosen,job['character'])
             job['plan_hash']=self.plan_hash(job)
             self.save(job)
@@ -504,12 +520,13 @@ class CharacterService:
         except (OSError,ValueError,TypeError):
             job['script_evidence_error']='write_unavailable'
 
-    def write(self, identifier, *, consent=False, review_token='', review_consent=False):
+    def write(self, identifier, *, consent=False, review_token='', review_consent=False, cost_token='', cost_consent=False):
         if self.read(identifier).get('automation_version')==1:
             from .episode_service import EpisodeFlow
             return EpisodeFlow(self).write(identifier,consent=consent,
-                                          review_token=review_token,review_consent=review_consent)
-        if review_token or review_consent:
+                                          review_token=review_token,review_consent=review_consent,
+                                          cost_token=cost_token,cost_consent=cost_consent)
+        if review_token or review_consent or cost_token or cost_consent:
             raise CharacterError('blocked')
         self.consent(consent)
         with self.lock():
@@ -690,10 +707,10 @@ class CharacterService:
                 self.save(job)
                 raise CharacterError(exc.code if isinstance(exc,CharacterError) else 'provider') from None
 
-    def submit(self, identifier, *, consent=False, quote_hash=''):
+    def submit(self, identifier, *, consent=False, quote_hash='', cost_confirmation_only=False):
         if self.read(identifier).get('automation_version')==1:
             from .episode_service import EpisodeFlow
-            return EpisodeFlow(self).submit(identifier,consent=consent,quote_hash=quote_hash)
+            return EpisodeFlow(self).submit(identifier,consent=consent,quote_hash=quote_hash,cost_confirmation_only=cost_confirmation_only)
         self.consent(consent)
         with self.lock():
             job=self.read(identifier)
@@ -710,7 +727,7 @@ class CharacterService:
             # Official supplier quotes only, never estimated token-dollar reservations or actual bills.
             day=(now()+timedelta(hours=9)).date().isoformat()
             total=amount(job['quote_total_usd'])
-            if total>amount(job['episode_limit']):
+            if not cost_confirmation_only and total>amount(job['episode_limit']):
                 raise CharacterError('budget')
             # Unknown submissions continue consuming this approved quote exposure; no automatic release.
             job['approved_day']=day
@@ -824,8 +841,9 @@ class CharacterService:
                         type(s.get('from')) is not int or not 1 <= s['from'] < s.get('position', 0))
                        for s in scenes):
                     raise CharacterError('blocked')
+            from .precision_causal import waiting_cut
             if (job['state']!='scene_review' or not 1<=len(scenes)<=60
-                    or any(s.get('state') not in companions for s in scenes)):
+                    or any(s.get('state') not in companions and not waiting_cut(job,s) for s in scenes)):
                 raise CharacterError('blocked')
             targets=[s for s in scenes if s['state'] in TERMINAL]
             if not targets:
@@ -993,7 +1011,9 @@ class CharacterService:
             return False
 
     def render(self, identifier, *, reviewed=False):
-        self.consent(reviewed)
+        from newsflow.scheduler.character_authority import automated_authority
+        if automated_authority(identifier, 'render') is None:
+            self.consent(reviewed)
         with self.lock():
             job=self.read(identifier)
             if job['state']=='completed':
@@ -1022,8 +1042,19 @@ class CharacterService:
                     from .studio_story import StudioStoryboard
                     from .kling import check
                     from .episode_story import parse_script
+                    if job.get('direct_video') and job.get('image_draft_id') and job['character'].get('background_music'):
+                        tools['fade_music'] = True
+                    if (job.get('direct_video') and job.get('image_draft_id')
+                            and job['character'].get('image_motion_version') in (3, 4, 5, 6, 7, 8, 9)):
+                        from .image_caption import draft_caption
+                        character = job['character']
+                        tools['protect_caption'] = True
+                        tools['image_caption'] = (character['image_caption'] if 'image_caption' in character
+                                                  else draft_caption(self.sessions, job['image_draft_id']))
+                        if (folder/'generation-reference.png').is_file():
+                            tools['image_reference'] = folder/'reference.png'
                     output=compose_studio(attempt,parse_script(job['script']),clips,
-                                          settings=check(job['studio_selection']),**tools)
+                                          settings=check(job['studio_selection']),**({'precise':True} if job.get('precision') else {}),**tools)
                 else:
                     output=self.composer(attempt,Storyboard.model_validate(job['script']),clips,sfx_root=self.root/'sfx',**tools)
                 review={'title':job['script']['title'],'output':output,'model':job['model'],'made_for_kids':job.get('made_for_kids'),

@@ -55,7 +55,8 @@ def test_paid_response_with_name_is_used_once_and_original_retained(tmp_path):
 
 def test_shortlist_bounds_all_categories_without_mutating_articles():
     from newsflow.news.ranking import CATEGORIES
-    rows=[SimpleNamespace(id=n*100+i,category=c,published_at=None) for n,c in enumerate((*CATEGORIES,'other')) for i in range(70)]
+    rows=[SimpleNamespace(id=n*100+i,category=c,published_at=None,title=f'기사 {i}',url=f'https://example.org/{i}')
+          for n,c in enumerate((*CATEGORIES,'other')) for i in range(70)]
     chosen,info=shortlist(rows)
     assert len(chosen)==270 and len(rows)==630
     assert all(x['selected']==30 for x in info['categories'])

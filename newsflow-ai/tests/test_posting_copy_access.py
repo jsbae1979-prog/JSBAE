@@ -17,8 +17,9 @@ from test_api_settings import configured
 from test_posting_copy import VALUE
 
 @pytest.mark.parametrize('provider',['claude_api','openai'])
+@pytest.mark.parametrize('platform',['','youtube','instagram'])
 @pytest.mark.parametrize('historical_unknown',[False,True])
-def test_scoped_keys_and_single_fake_call(app,monkeypatch,provider,historical_unknown):
+def test_scoped_keys_and_single_fake_call(app,monkeypatch,provider,historical_unknown,platform):
     root=private_directory(app.state.config.data_dir/'posting-private')
     app.state.config=SimpleNamespace(**{**vars(app.state.config),'data_dir':root})
     class Native(FakeCipher):
@@ -47,6 +48,7 @@ def test_scoped_keys_and_single_fake_call(app,monkeypatch,provider,historical_un
     with TestClient(owner.wrap(OperatingRequests(auth),auth),base_url=session.origin,client=('127.0.0.1',43210),follow_redirects=False) as c:
         c.cookies.set(session.cookie_name,session.claim(session.launch_url().split('#')[1]));c.get('/studio/publishing')
         body={'project_id':source['id'],'source_hash':digest(source),'revision':'0','copy':json.dumps(VALUE),'provider':provider,'request_id':uuid4().hex,'consent':'true','csrf_token':c.cookies.get('newsflow_csrf')}
+        body['platform']=platform
         assert c.post(PATH,data={**body,'csrf_token':'bad'},headers={'Origin':session.origin}).status_code==403
         assert c.post(PATH,data=body,headers={'Origin':'https://outside.invalid'}).status_code==403
         assert c.post(PATH,data={**body,'consent':'false'},headers={'Origin':session.origin}).status_code==409

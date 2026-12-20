@@ -32,7 +32,7 @@ class TikTokCallback:
             ("tcp_connections", "http_requests", "read_failures", "rejected_requests"), 0)
 
     def start(self, config: DesktopConfig, *, ttl=300) -> SecretStr:
-        if not self.synthetic and not production_enabled():
+        if not self.synthetic and not (getattr(self,"desktop_enabled",False) or production_enabled()):
             raise TikTokError("blocked")
         with self._lock:
             if self._server or self._used:

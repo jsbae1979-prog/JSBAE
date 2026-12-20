@@ -1,0 +1,13 @@
+dialog.news-review { box-sizing:border-box; width:min(44rem,94vw); max-height:85vh; overflow:auto; padding:0 1.25rem 1.25rem; color:#edf4fc; background:#101d31; border:1px solid #41637e; border-radius:.75rem; }
+.news-review::backdrop { background:rgb(2 8 18 / .72); }
+.news-review header { position:sticky; top:0; display:flex; align-items:center; justify-content:space-between; gap:1rem; padding:.8rem 0; background:#101d31; z-index:1; }
+.news-review h2 { margin:0; font-size:1.1rem; }
+.news-review form,.news-review fieldset { display:grid; gap:.65rem; }
+.news-review fieldset { min-width:0; border:1px solid #39556c; border-radius:.5rem; padding:.8rem; }
+.news-review label { display:block; }
+.news-review select,.news-review textarea { display:block; margin-top:.25rem; box-sizing:border-box; width:100%; }
+.news-review select { text-overflow:ellipsis; }
+.news-review textarea { min-height:3.4rem; resize:vertical; }
+.news-review input[type=checkbox] { vertical-align:middle; width:auto; }
+.news-review button[type=submit] { justify-self:start; }
+.news-review p { overflow-wrap:anywhere; }

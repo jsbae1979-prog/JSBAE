@@ -35,7 +35,7 @@ def output_for(evidence):
 @pytest.mark.parametrize("kind,rule", [
     ("valid", None), ("schema_type", "curation_schema"), ("schema_count", "curation_schema"),
     ("coverage", "curation_coverage"), ("count", "curation_ranking_count"),
-    ("group", "curation_group"), ("numbers", "curation_numbers"),
+    ("group", "curation_group"), ("numbers", None),
     ("score", "curation_score_order"), ("search", "curation_search"),
     ("exposure", "curation_exposure"),
 ])
@@ -112,6 +112,9 @@ def test_real_adapter_fake_json_keeps_rules_and_persists_only_safe_diagnostics(
             with pytest.raises(APISettingsError, match="이미 기록된 요청"):
                 reserve(svc.api_budget, svc.api_key_stores["claude_api"], f"intelligence:{run.id}")
         else:
+            if kind == "numbers":
+                assert run.result["source_repair"]["initial_failure"]["number_field"] == "summary"
+                assert "999999" not in run.result["ranking"][0]["summary"]
             assert len(run.result["comparisons"]) == 81 and len(run.result["ranking"]) == 3
     assert len(calls) == 1
 

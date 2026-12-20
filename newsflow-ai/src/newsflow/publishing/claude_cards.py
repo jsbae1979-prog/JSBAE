@@ -83,7 +83,7 @@ readable Korean typography, title/body placement and safe margins. Do not produc
 image or a fixed icon template. Use explanatory illustration, never fake documentary evidence,
 identifiable victims, perpetrators, logos or reconstructed real incidents. No code, URLs or external assets.
 The separate image API will receive this direction together with the exact title, body and source labels.
-It must include the AI disclosure 'AI 생성 이미지 · 실제 현장 사진 아님'.
+Do not add an unrequested footer to the image.
 This request writes the plan only; it does not generate pixels or authorize the image API.""" + "\n" + MINIMAL_TEXT + "\nFor violence, conflict, disaster, sexual crime, children, protests, identity groups or named people, image_prompt must enforce: " + PROTECTION
 
 

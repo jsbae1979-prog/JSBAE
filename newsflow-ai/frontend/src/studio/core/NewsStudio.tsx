@@ -54,7 +54,7 @@ export default function NewsStudio({
     [category, setCategory] = useState(""),
     [id, setId] = useState<number | null>(null),
     [recent, setRecent] = useState<number[]>([]),
-    [collectionMethod,setCollectionMethod]=useState("rss");
+    [collectionMethod,setCollectionMethod]=useState("serpapi");
   const all = c.list("articles"),
     currentTop3 = (c.context?.top3 ?? []).filter((item: Item) =>
       item.articleIds.some((articleId: number) => all.some(article => article.id === articleId))),

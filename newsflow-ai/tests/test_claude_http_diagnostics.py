@@ -7,7 +7,7 @@ import pytest
 from test_api_settings import reserve
 from test_api_settings import sessions as sessions  # noqa: PLC0414
 from test_api_settings import store as store  # noqa: PLC0414
-from test_claude_analysis_response import analyze, latest
+from test_claude_analysis_response import SENT_BAD_RESPONSE, analyze, latest
 from test_claude_analysis_response import no_external_calls as no_external_calls  # noqa: PLC0414
 from test_claude_analysis_response import state as state  # noqa: PLC0414
 
@@ -65,7 +65,7 @@ def test_rejected_request_is_stored_safely_once_and_unknown_usage_is_preserved(s
         analyze(state)
     run, reservation = latest(state)
     assert caught.value.code == "ai_bad_response"
-    assert run.result == {"analysis_failure": {
+    assert run.result == {**SENT_BAD_RESPONSE, "analysis_failure": {
         "failure_reason": "request_rejected", "http_status": 400, **extra}}
     # Explicit, allowlisted HTTP 400 rejection is a failed request; malformed
     # evidence remains unknown. Missing billing data is never a zero-cost claim.

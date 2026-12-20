@@ -43,6 +43,19 @@ def test_complete_message_is_assembled_with_final_cumulative_usage_without_waiti
                     'usage':{'input_tokens':12,'output_tokens':8}}
 
 
+def test_director_json_split_across_consecutive_text_blocks_is_assembled_once():
+    rows=events()
+    rows[2][1]['delta']['text']='{"title":'
+    rows[4:4]=[
+        ('content_block_start',{'index':1,'content_block':{'type':'text','text':''}}),
+        ('content_block_delta',{'index':1,'delta':{'type':'text_delta','text':'"몽실"}'}}),
+        ('content_block_stop',{'index':1}),
+    ]
+    result=json.loads(receive(encode(rows)))
+    assert json.loads(result['content'][0]['text'])=={'title':'몽실'}
+    assert result['usage']=={'input_tokens':12,'output_tokens':8}
+
+
 @pytest.mark.parametrize('change',['missing_stop','missing_start','missing_delta','extra_block','wrong_index','wrong_delta','invalid_usage','mismatch_type','error','bad_json','missing_final_usage','bad_utf8'])
 def test_interrupted_or_invalid_stream_never_becomes_a_completed_response(change):
     rows=events()

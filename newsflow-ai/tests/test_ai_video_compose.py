@@ -1,4 +1,4 @@
-"""Phase 5D composition: the clip FFmpeg argv, the labelled overlay, real clip renders and start_ai.
+"""Phase 5D composition: FFmpeg arguments, title and caption overlay, clip provenance and output.
 
 The FFmpeg/ffprobe tests run the real binaries on local files only (FakeVideoProvider clips made
 with lavfi); they skip when the binaries are missing. Text rasterising tests need a Korean font
@@ -240,10 +240,10 @@ def test_render_dispatches_clip_scene_to_clip_command_and_overlay(tmp_path):
     assert "-filter_complex" not in commands[2] and str(clip) not in commands[2]
     with Image.open(work / "scene-000.png") as layer, Image.open(work / "scene-001.png") as plain:
         assert layer.mode == "RGBA" and plain.mode == "RGB"
-        assert layer.getpixel((150, 540)) == (*LABEL_YELLOW, 255)
+        assert layer.getpixel((150, 540)) == (16, 23, 38, 214)
         assert plain.getpixel((150, 540))[:3] != LABEL_YELLOW
     assert final == work / "result.mp4"
-    assert metadata["ai_generated_scenes"] == [0] and metadata["ai_label"] == AI_SCENE_LABEL
+    assert metadata["ai_generated_scenes"] == [0] and metadata["ai_label"] is None
     assert metadata["audio_fit"] is False and metadata["audio"] == "silent"
 
 
@@ -296,26 +296,22 @@ def test_audio_fit_branch_keeps_the_clip_with_fitted_seconds(tmp_path):
     assert first == expected
     assert first[first.index("-f") + 1] == "matroska" and first[first.index("-t") + 1] == f"{timings[0]['seconds']:.3f}"
     assert "-filter_complex" not in run.call_args_list[1].args[0]
-    assert metadata["ai_generated_scenes"] == [0] and metadata["ai_label"] == AI_SCENE_LABEL
+    assert metadata["ai_generated_scenes"] == [0] and metadata["ai_label"] is None
 
 
 # ------------------------------------------------------------------ overlay and card pixels
 
 
-def test_overlay_draws_opaque_label_band_and_leaves_the_clip_visible(tmp_path, korean_font):
+def test_overlay_contains_no_fixed_ai_ribbon_and_leaves_the_clip_visible(tmp_path, korean_font):
     plan = RenderPlan("한국어 제목 · 합성 뉴스 검증", [ScenePlan(2, "내레이션", "AI 장면 자막")], SOURCES)
     target = tmp_path / "overlay.png"
     overlay(plan, plan.scenes[0], 0, target, korean_font)
     with Image.open(target) as image:
         assert image.format == "PNG" and image.mode == "RGBA" and image.size == (1080, 1920)
-        band = image.crop((110, 500, 970, 580))  # the rounded band without its corners
-        assert band.getchannel("A").getextrema() == (255, 255)
-        yellow = sum(count for count, colour in band.getcolors(band.width * band.height) if colour == (*LABEL_YELLOW, 255))
-        assert yellow / (band.width * band.height) > 0.8  # the rest is the dark label text
-        for strip in ((110, 500, 130, 580), (950, 500, 970, 580)):  # margins clear of Noto/Malgun text
-            assert image.crop(strip).getcolors() == [((strip[2] - strip[0]) * 80, (*LABEL_YELLOW, 255))]
+        band = image.crop((110, 500, 970, 580))
+        assert band.getcolors() == [(band.width * band.height, (16, 23, 38, 214))]
         assert image.crop((0, 700, 1080, 1300)).getchannel("A").getextrema() == (0, 0)
-        assert image.getpixel((5, 5)) == (16, 23, 38, 214)  # translucent title band above the label
+        assert image.getpixel((5, 5)) == (16, 23, 38, 214)  # translucent title band
         assert image.getpixel((5, 1900)) == (16, 23, 38, 214)  # translucent subtitle/source band
 
 
@@ -358,7 +354,7 @@ def test_card_is_deterministic_has_no_ai_label_and_ignores_clip_fields(tmp_path,
 
 @needs_ffmpeg
 @pytest.mark.parametrize("fit_audio", [False, True], ids=["planned-seconds", "audio-fit"])
-def test_fake_provider_clip_and_card_render_a_playable_labelled_mp4(tmp_path, korean_font, fit_audio):
+def test_fake_provider_clip_and_card_render_without_a_fixed_ai_ribbon(tmp_path, korean_font, fit_audio):
     clip = fake_clip(tmp_path / "clip.mp4", 2)
     clip_format = probe_clip(clip)["format"]
     assert clip_format == "mov"
@@ -375,7 +371,7 @@ def test_fake_provider_clip_and_card_render_a_playable_labelled_mp4(tmp_path, ko
     assert final == work / "result.mp4" and progress[-1] == 95
     assert metadata["playable"] is True and metadata["video_codec"] == "h264" and metadata["audio_codec"] == "aac"
     assert (metadata["width"], metadata["height"]) == (1080, 1920)
-    assert metadata["ai_generated_scenes"] == [0] and metadata["ai_label"] == AI_SCENE_LABEL
+    assert metadata["ai_generated_scenes"] == [0] and metadata["ai_label"] is None
     assert metadata["expected_duration"] == 3 and abs(metadata["duration"] - 3) <= 0.1
     assert metadata["audio_fit"] is fit_audio
     payload = ffprobe(final)
@@ -388,7 +384,7 @@ def test_fake_provider_clip_and_card_render_a_playable_labelled_mp4(tmp_path, ko
     ai_frame = frame(final, 0.5, tmp_path / "ai.png")
     card_frame = frame(final, boundary + 0.5, tmp_path / "card.png")
     assert ai_frame.size == (1080, 1920)
-    assert is_label_yellow(ai_frame.getpixel((150, 540))) and is_label_yellow(ai_frame.getpixel((930, 540)))
+    assert not any(is_label_yellow(ai_frame.getpixel(point)) for point in ((150, 540), (930, 540)))
     assert not is_label_yellow(card_frame.getpixel((150, 540)))
     # The clip shows through the transparent middle; the card scene keeps its own panel there.
     assert mean_difference(ai_frame.crop(MIDDLE), card_frame.crop(MIDDLE)) > 10
@@ -447,11 +443,11 @@ def test_landscape_clip_shorter_than_scene_is_cropped_looped_and_its_audio_dropp
     video = stream(ffprobe(final), "video")
     assert (video["width"], video["height"], video["pix_fmt"]) == (1080, 1920, "yuv420p")
     assert abs(float(video["duration"]) - 7) < 0.05 and abs(int(video["nb_frames"]) - 210) <= 1
-    # Looped, not frozen: 6.5 s shows the clip's 1.5 s frame again, and the label stays burned in.
+    # The clip's 1.5 s frame appears again after looping.
     early, late, other = (frame(final, t, tmp_path / f"f{t}.png") for t in (1.5, 6.5, 3.0))
     assert mean_difference(early.crop(MIDDLE), late.crop(MIDDLE)) < 1.5
     assert mean_difference(early.crop(MIDDLE), other.crop(MIDDLE)) > 20  # the clip hue rotates over time
-    assert is_label_yellow(late.getpixel((150, 540)))
+    assert not is_label_yellow(late.getpixel((150, 540)))
     # Only the (silent) narration WAV is heard; the clip's 1 kHz tone never reaches the MP4.
     detect = subprocess.run(
         [shutil.which("ffmpeg"), "-hide_banner", "-nostdin", "-i", str(final), "-map", "0:a", "-af", "volumedetect",

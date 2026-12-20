@@ -236,7 +236,7 @@ def test_version_default_rollback_and_existing_ceiling(monkeypatch):
     assert prompt_instruction('script') == SCRIPT_INSTRUCTION_V1
     assert prompt_instruction('analysis') == ANALYSIS_INSTRUCTION_V1
     assert prompt_version({'script_method': 'api_grounded_v2'}) == 'v2'
-    assert prompt_options(Options(model='claude-sonnet-4-6', max_tokens=100_000), 'script', 'v2').max_tokens == 100_000
+    assert prompt_options(Options(model='claude-sonnet-4-6', max_tokens=128_000), 'script', 'v2').max_tokens == 128_000
     assert prompt_options(Options(max_tokens=8990), 'analysis', 'v2').max_tokens == 9000
     monkeypatch.setenv('NEWSFLOW_SCRIPT_PROMPT_VERSION', 'invalid')
     with pytest.raises(ValueError):

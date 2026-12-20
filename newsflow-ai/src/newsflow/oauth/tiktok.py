@@ -67,7 +67,7 @@ class TikTokConnectionService:
     def _permit(self, consent):
         if consent is not True:
             raise TikTokError("consent")
-        if not self.synthetic and not production_enabled():
+        if not self.synthetic and not (getattr(self,"desktop_enabled",False) or production_enabled()):
             raise TikTokError("blocked")
 
     def status(self):
@@ -84,7 +84,7 @@ class TikTokConnectionService:
             port = setting(session, "tiktok.port") or "0"
         return {"accounts": accounts, "client": self.client.status(), "port": port,
                 "pending": any(a["status"] in PENDING for a in accounts),
-                "enabled": self.synthetic or production_enabled(), "synthetic": self.synthetic,
+                "enabled": self.synthetic or getattr(self,"desktop_enabled",False) or production_enabled(), "synthetic": self.synthetic,
                 "redirect": f"http://127.0.0.1:{port if port != '0' else '*'}/oauth/tiktok/callback/"}
 
     def save_client(self, raw):
@@ -146,6 +146,7 @@ class TikTokConnectionService:
             config = self.client.config()
             account_id, op, revision = self._claim(account_id, "connect", config=config)
             listener = TikTokCallback(synthetic=self.synthetic)
+            listener.desktop_enabled = getattr(self,"desktop_enabled",False)
             self._listeners[account_id] = listener
             try:
                 url = listener.start(config)

@@ -42,7 +42,8 @@ def services(request):
                 def upload_reel(self, *args):
                     return MetaGraph(accounts.config()["graphVersion"]).upload_reel(*args)
 
-            publisher = MetaPublishing(accounts, Graph(), lambda key: resolve_content(state, key), delivery)
+            publisher = MetaPublishing(accounts, Graph(), lambda key: resolve_content(state, key), delivery,
+                                       ffmpeg=getattr(getattr(state, 'character', None), 'ffmpeg', None))
             publisher.recover()  # Mark interrupted POSTs unknown; never resume them.
             state.meta_connections, state.meta_publishing = accounts, publisher
         return state.meta_connections, state.meta_publishing
@@ -208,8 +209,8 @@ def storage(
 
 
 @router.post("/api/meta/publications/{identifier}/send")
-def send(request: Request, identifier: str, consent: bool = Form(False)):
-    return safely(lambda: services(request)[1].send(identifier, consent=consent))
+def send(request: Request, identifier: str, consent: bool = Form(False), retry: bool = Form(False)):
+    return safely(lambda: services(request)[1].send(identifier, consent=consent, retry=retry))
 
 
 @router.post("/api/meta/publications/{identifier}/check")

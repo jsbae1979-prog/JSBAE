@@ -39,6 +39,18 @@ def codes(value, source=None):
     return {n['code'] for n in explainer_findings(value, source or evidence())}
 
 
+def test_original_news_flags_recited_meaning_scene_only_as_editorial_feedback():
+    value = compact_script()
+    source = deepcopy(evidence())
+    source.update(curation_contract={"version": 1}, original_source_version=1)
+    source["articles"][0]["summary"] = value["scenes"][1]["narration"]
+    notes = explainer_findings(value, source)
+    copied = [n for n in notes if n["code"] == "explainer_repeated_copy"]
+    assert len(copied) == 1 and copied[0]["level"] == "info" and "2번" in copied[0]["message"]
+    source.pop("original_source_version")
+    assert "explainer_repeated_copy" not in codes(value, source)
+
+
 @pytest.mark.parametrize('duration', [30, 45, 60])
 @pytest.mark.parametrize('mode', ['QUICK', 'STANDARD'])
 @pytest.mark.parametrize('rate', [-5, 0, 5])

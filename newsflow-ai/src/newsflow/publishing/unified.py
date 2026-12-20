@@ -16,6 +16,7 @@ from threading import RLock
 from sqlalchemy import select, update
 
 from newsflow.db.models import (
+    OAuthConnection,
     PlatformAccount,
     PublishDraft,
     PublishEvidence,
@@ -24,7 +25,7 @@ from newsflow.db.models import (
     RenderJob,
 )
 from newsflow.oauth.instagram import InstagramConnectionError
-from newsflow.oauth.youtube import YouTubeConnectionError
+from newsflow.oauth.youtube import MODE as YOUTUBE_MODE, YouTubeConnectionError, youtube_grant_expired
 
 from .categories import valid_category
 from .platforms import PlatformBlocked
@@ -40,6 +41,26 @@ _BLOCKED_CONNECTION = {"not_connected", "auth_relay_required", "client_missing",
                        "permission_denied", "professional_required", "expired", "consent_required",
                        "pending", "identity_mismatch"}
 _FIELDS = ("title", "description", "hashtags", "content_reviewed", "copyright_confirmed", "sources_confirmed", "ai_disclosure")
+
+
+_YOUTUBE_RECONNECT = "YouTube 업로드 권한이 만료되었습니다. 계정 설정에서 기존 채널을 다시 연결한 뒤 바로 게시하세요."
+
+
+def _expired_before_upload(target):
+    return (target["platform"] == "youtube" and target["status"] == "blocked"
+            and target.get("error_code") == "expired" and target.get("job_id") is None)
+
+
+def _can_continue(session, target):
+    if target["status"] in {"ready", "waiting"}:
+        return True
+    if not _expired_before_upload(target):
+        return False
+    connection = session.get(OAuthConnection, target["account_id"])
+    account = session.get(PlatformAccount, target["account_id"])
+    return bool(account and account.api_ready and connection and connection.mode == YOUTUBE_MODE
+                and connection.status == "connected" and not youtube_grant_expired(session, connection)
+                and not session.scalar(select(PublishJob.id).where(PublishJob.draft_id == target["draft_id"]).limit(1)))
 
 
 def _digest(value: dict) -> str:
@@ -148,7 +169,13 @@ class UnifiedPublishingService:
                 render = session.get(RenderJob, render_job_id)
                 if not render:
                     raise PublishingError("완성 영상을 찾지 못했습니다.")
-                media_hash = hash_file(self.local.media_path(render))
+                media_path = self.local.media_path(render)
+                media_hash = hash_file(media_path)
+                if "youtube" in accounts:
+                    from .youtube_covers import selected
+                    poster = selected(f"news:{render_job_id}", media_path, media_hash)
+                    if poster:
+                        metadata["thumbnail"] = poster
                 for platform, account_id in accounts.items():
                     self.local.account_check(session, account_id, platform)
             identities = {p: self.extensions[p].account_identity(a) for p, a in accounts.items() if p in self.extensions}
@@ -159,6 +186,12 @@ class UnifiedPublishingService:
                 if (review["fingerprint"] == fingerprint
                         and all(target["status"] != "superseded" for target in state["targets"].values())
                         and all(self._snapshot_matches(target) for target in state["targets"].values())):
+                    # A previously blocked local media check can recover without a new draft.
+                    existing = self.get(review["cohort_id"])
+                    failed_profiles = {r["platform"] for r in existing["checks"] if r["key"] == "video_profile"}
+                    for target in existing["targets"]:
+                        if target["platform"] in failed_profiles and target["status"] == "ready":
+                            self.local.validate(target["draft_id"])
                     return review["cohort_id"]
             targets = {}
             for platform in _PLATFORMS:
@@ -239,7 +272,14 @@ class UnifiedPublishingService:
                 valid = valid and bool(local_checks) and all(row["status"] == "pass" for row in local_checks)
                 reviewed = reviewed and valid
                 checks.extend({**row, "platform": target["platform"]} for row in local_checks if row["status"] != "pass")
-                target["can_continue"] = valid and target["status"] in {"ready", "waiting"}
+                if target["platform"] == "youtube" and target.get("job_id"):
+                    receipt = session.get(PublishJob, target["job_id"])
+                    if receipt and receipt.status == "uploaded" and " · 표지 " in receipt.message:
+                        target["message"] = receipt.message
+                target["can_continue"] = valid and _can_continue(session, target)
+                if _expired_before_upload(target):
+                    target["message"] = ("채널이 다시 연결되었습니다. 바로 게시를 눌러 진행하세요."
+                                         if target["can_continue"] else _YOUTUBE_RECONNECT)
             return {**deepcopy(review.payload), "id": cohort_id, "targets": deepcopy(targets),
                     "results": deepcopy(targets), "checks": checks, "reviewed": reviewed,
                     "platforms": list(state["targets"]),
@@ -286,11 +326,12 @@ class UnifiedPublishingService:
                             .values(updated_at=PublishDraft.updated_at))
             review, state = self._load(session, cohort_id)
             target = state["targets"][platform]
-            if target["status"] not in {"ready", "waiting"}:
+            if not _can_continue(session, target):
                 return None
             draft = session.get(PublishDraft, target["draft_id"])
             if not draft or self._snapshot(draft) != target["snapshot"]:
                 raise ConflictError("게시 직전 초안이 변경되었습니다.")
+            target.pop("error_code", None)
             target.update(status="running", message="승인한 플랫폼의 게시 작업을 진행 중입니다.", approval=approval)
             self._record(session, review, state)
             return deepcopy(target)
@@ -326,7 +367,8 @@ class UnifiedPublishingService:
             raise PublishingError("선택한 계정과 영상의 이번 게시 실행에 동의하세요.")
         payload, state = self._preflight(cohort_id, approval_token)
         selected = state["targets"]
-        active = {platform for platform, target in selected.items() if target["status"] in {"ready", "waiting"}}
+        with self.sessions() as session:
+            active = {platform for platform, target in selected.items() if _can_continue(session, target)}
         if "youtube" in active and (privacy not in {"private", "unlisted", "public"}
                 or type(made_for_kids) is not bool or (privacy != "private" and youtube_public_consent is not True)):
             raise PublishingError("YouTube 공개 범위·아동용 여부와 필요한 공개 동의를 확인하세요.")
@@ -346,15 +388,18 @@ class UnifiedPublishingService:
                     "youtube_public_consent": "youtube" in active and youtube_public_consent is True,
                     "instagram_public_consent": instagram_public_consent is True}
         for platform in _PLATFORMS:
-            if platform not in selected:
+            if platform not in active:
                 continue
             target = self._claim(cohort_id, platform, approval)
             if target is None:
                 continue
             try:
                 if platform == "youtube":
+                    from .live import LivePublishingService
                     job_id = self.youtube.execute(target["draft_id"], target["revision"], privacy=privacy,
-                        made_for_kids=made_for_kids, consent=True, public_consent=youtube_public_consent)
+                        made_for_kids=made_for_kids, consent=True, public_consent=youtube_public_consent,
+                        **({"approved_cover":payload["metadata"].get("thumbnail", "")}
+                           if isinstance(self.youtube, LivePublishingService) else {}))
                 elif platform in self.extensions:
                     if target.get("job_id"):
                         job_id = self.extensions[platform].check(target["job_id"], consent=True)

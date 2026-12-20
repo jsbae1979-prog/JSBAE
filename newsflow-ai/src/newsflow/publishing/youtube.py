@@ -93,9 +93,13 @@ class GoogleUploadTransport:
         self.timeout = timeout
 
     def request(self, method: str, url: str, headers: dict[str, str], body: bytes) -> UploadHTTPResponse:
-        if not ((method == "POST" and url == UPLOAD_URL) or (method == "PUT" and _session_url(url))):
+        from .youtube_covers import READ, WRITE, VIDEO
+        check = method == "GET" and url.startswith(READ) and VIDEO.fullmatch(url[len(READ):]) and not body
+        poster = method == "POST" and url.startswith(WRITE) and VIDEO.fullmatch(url[len(WRITE):]) and (
+            headers.get("Content-Type") == "image/jpeg" and 4 <= len(body) <= 2*1024**2)
+        if not (check or poster or (method == "POST" and url == UPLOAD_URL) or (method == "PUT" and _session_url(url))):
             raise YouTubeUploadError("invalid_input")
-        request = Request(url, data=body, headers=headers, method=method)
+        request = Request(url, data=None if check else body, headers=headers, method=method)
         opener = build_opener(HTTPSHandler(context=ssl.create_default_context()), _NoRedirect())
         try:
             try:

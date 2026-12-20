@@ -1,0 +1,22 @@
+{% extends 'base.html' %}
+{% block content %}
+<section class="easy-panel">
+  <h1>기사 분석 요청 복구</h1>
+  {% if not reviews %}<p>검토할 미확정 요청이 없습니다.</p>{% endif %}
+  {% for item in reviews %}
+  <form method="post" action="/news/curation/request-review">
+    {{ csrf_field() }}
+    <input type="hidden" name="reservation_id" value="{{ item.id }}">
+    <input type="hidden" name="fingerprint" value="{{ item.fingerprint }}">
+    <input type="hidden" name="other" value="{{ 'true' if item.other else 'false' }}">
+    <input type="hidden" name="provider" value="{{ provider }}">
+    <input type="hidden" name="model" value="{{ model }}">
+    <p>{{ item.model }} · {{ item.request_id }} · 요청 당시 최대 US${{ item.upper }}</p>
+    <p>공급사 사용량에서 이 요청을 확인하세요. 실제 청구액은 미확정입니다.</p>
+    <label><input type="checkbox" name="consent" value="true" required>이전 요청을 보존하고 새 기사 분석의 비용 위험을 확인했습니다.</label>
+    <button type="submit">확인 기록 저장</button>
+  </form>
+  {% endfor %}
+  <a href="/studio/news">뉴스 스튜디오로 돌아가기</a>
+</section>
+{% endblock %}

@@ -27,11 +27,11 @@ from .episode_policy import (
 )
 
 
-def edit_timeline(story, target_seconds, presets=None):
+def edit_timeline(story, target_seconds, presets=None, *, precise=False):
     """Quantize at 30 fps; preserve natural timing for newly accepted boundary cases."""
     presets = presets or load_edit_presets()
     scenes = _get(story, 'scenes', [])
-    if type(target_seconds) is not int or target_seconds not in range(15, 61, 5) or not scenes:
+    if type(target_seconds) is not int or target_seconds not in range(15, 61, 1 if precise else 5) or not scenes:
         raise CharacterError('media')
     total = total_playback_seconds(story, presets)
     from .episode_policy import valid_playback_seconds
@@ -97,11 +97,18 @@ def _caption(value):
     return ''.join(' ' if ord(c) < 32 else {'\\': '＼', '{': '｛', '}': '｝'}.get(c, c) for c in value)
 
 
-def write_captions(target, story, timeline, presets):
+def ending_caption_start(timeline, precision_edges=False):
+    last = timeline[-1]
+    total = last['start'] + last['seconds']
+    window = min(2, last['seconds'] / 2) if precision_edges else 2
+    return max(0, total - window)
+
+
+def write_captions(target, story, timeline, presets, *, precision_edges=False):
     caption = presets['caption']
     if caption.get('preset') == 'social_v1':
         from .social_captions import write
-        return write(target, story, timeline, presets)
+        return write(target, story, timeline, presets, precision_edges=precision_edges)
     margin = round(1920 * caption['top_margin_ratio'])
     lines = ['[Script Info]', 'ScriptType: v4.00+', 'PlayResX: 1080', 'PlayResY: 1920',
              'WrapStyle: 0', 'ScaledBorderAndShadow: yes', '', '[V4+ Styles]',
@@ -114,16 +121,21 @@ def write_captions(target, story, timeline, presets):
     total = timeline[-1]['start'] + timeline[-1]['seconds']
     hook, ending = _caption(_get(story, 'hook_caption', '')), _caption(_get(story, 'end_caption', ''))
     events = []
+    ending_start = ending_caption_start(timeline, precision_edges)
+    hook_end = min(2, timeline[0]['seconds'] if precision_edges else total)
     if hook:
-        events.append((0, min(2, total), hook))
-    for scene, row in zip(_get(story, 'scenes'), timeline):
+        events.append((0, hook_end, hook))
+    for index, (scene, row) in enumerate(zip(_get(story, 'scenes'), timeline)):
         text = _caption(_get(scene, 'caption', ''))
-        start = max(row['start'], 2 if hook else 0)
-        end = min(row['start'] + row['seconds'], total - 2 if ending else total)
+        if precision_edges and ((index == 0 and text == hook)
+                                or (index == len(timeline) - 1 and text == ending)):
+            continue
+        start = max(row['start'], hook_end if hook else 0)
+        end = min(row['start'] + row['seconds'], ending_start if ending else total)
         if text and end > start:
             events.append((start, end, text))
     if ending:
-        events.append((max(0, total - 2), total, ending))
+        events.append((ending_start, total, ending))
     lines.extend(f'Dialogue: 0,{_ass_time(start)},{_ass_time(end)},Main,,0,0,0,,{text}'
                  for start, end, text in events)
     target.write_text('\n'.join(lines) + '\n', encoding='utf-8-sig')
@@ -159,12 +171,12 @@ def audio_join_filters(timeline, crossfade):
     return filters, previous
 
 
-def compose_episode(folder, story, clips, *, settings, ffmpeg=None, ffprobe=None):
+def compose_episode(folder, story, clips, *, settings, ffmpeg=None, ffprobe=None, precise=False):
     """Edit reviewed v3 clips without any external calls or additional speech."""
     presets, effects = load_edit_presets(), load_sfx_map()
     scenes, target = _get(story, 'scenes'), settings.get('duration')
     requested_target=target
-    timeline = edit_timeline(story, target, presets)
+    timeline = edit_timeline(story, target, presets, precise=precise)
     target=round(sum(row['seconds'] for row in timeline),6)
     if (len(clips) != len(scenes) or settings.get('aspect_ratio') != '9:16'
             or settings.get('sound') not in {'on', 'off'}):
@@ -192,7 +204,8 @@ def compose_episode(folder, story, clips, *, settings, ffmpeg=None, ffprobe=None
         raise CharacterError('media')
     (work / 'fonts').mkdir()
     shutil.copyfile(font, work / 'fonts' / 'NotoSansKR.ttf')
-    caption_count = write_captions(work / 'captions.ass', story, timeline, presets)
+    caption_count = write_captions(work / 'captions.ass', story, timeline, presets,
+        precision_edges=precise and bool(_get(story, 'hook_caption', '') or _get(story, 'end_caption', '')))
     normalized = []
     for index, (clip, scene, row) in enumerate(zip(clips, scenes, timeline)):
         clip = Path(clip)

@@ -42,6 +42,16 @@ def suggest_metadata(title: str, snapshot: dict, sources: dict) -> dict:
     description = "대본 기반 초안 · 게시 전 사실·출처 확인 필요"
     if summary.strip():
         description += "\n\n" + summary.strip()
+    from .article_copy import article_copy
+    news = article_copy(title, snapshot, sources)
+    if news:
+        try:
+            reject_secrets(news)
+        except PublishingError:
+            return empty
+        hashtags = " ".join(news["hashtags"])
+        description = news["description"]
+        budget = min(1800, 2100 - _units(title) - _units(hashtags) - 2)
     urls, included, omitted = [], [], 0
     articles = sources.get("articles", []) if isinstance(sources, dict) else []
     for article in articles if isinstance(articles, list) else []:

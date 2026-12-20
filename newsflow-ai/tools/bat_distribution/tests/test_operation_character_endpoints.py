@@ -203,6 +203,7 @@ def test_new_endpoints_keep_real_localaccess_origin_and_original_csrf_middleware
  ('GET','/api/studio/characters/queues'),
  ('GET','/api/studio/characters/queues/'+JOB),
  ('POST','/api/studio/characters/profiles/save'),
+ ('POST','/api/studio/characters/profiles/char_'+JOB+'/delete'),
  ('POST','/api/studio/characters/profiles/char_'+JOB+'/topics/manual'),
  ('POST','/api/studio/characters/'+JOB+'/script'),
  ('GET','/character/'+JOB+'/clips/60'),

@@ -97,6 +97,15 @@ def test_unverified_expired_wrong_app_and_missing_scopes_never_import(invalid):
     assert len(graph.calls) <= 2
 
 
+def test_non_expiring_user_and_page_still_require_a_data_access_deadline():
+    graph = DiscoveryGraph()
+    graph.invalid = {"expires_at": 0}
+    grants, _ = discover(SecretStr("synthetic-user"), DEFAULTS, graph=graph)
+    assert grants["101"].page_expires_at is None
+    assert grants["101"].user_expires_at == grants["101"].data_expires_at
+    assert grants["101"].data_expires_at > utcnow()
+
+
 def factory(graph):
     return lambda token, cfg: discover(token, cfg, graph=graph)
 
@@ -109,6 +118,7 @@ def test_import_no_relay_page_selection_secret_cleanup_owner_separation(env):
     assert len(env.a.vault.values) == before  # Discovery never persists a token.
     view = env.a.status()
     assert view["directPending"] and len(view["pages"]) == 2 and not view["configured"]
+    assert all(p["pageExpiresAt"] is None and p["dataExpiresAt"] for p in view["pages"])
     assert "synthetic-user" not in json.dumps(view) and "synthetic-page" not in json.dumps(view)
     with pytest.raises(MetaError):
         env.a.select_page("999")

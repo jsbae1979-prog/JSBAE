@@ -1,13 +1,22 @@
 import { useState } from "react";
 import { useStudio, StudioFrame, ImageTabs } from "./shared";
 import NewsShortsStudio from "./NewsShortsStudio";
+import CharacterShortsWorkspace from "./CharacterShortsWorkspace";
 import CharacterStudio from "./CharacterStudio";
 import ImageStudio from "./ImageStudio";
 import TopThreeImageStudio from "./TopThreeImageStudio";
 import NewsStudio from "./NewsStudio";
 import "./core-studios.css";
 
-export default function CoreStudios({
+export default function CoreStudios(props: {module: string; onNavigate: (page: string) => void}) {
+  if (props.module === "characters") {
+    const query = new URLSearchParams(location.search);
+    if (query.has("project") || (!query.has("job_id") && !query.has("precision"))) return <CharacterShortsWorkspace />;
+  }
+  return <ExistingStudio {...props} />;
+}
+
+function ExistingStudio({
   module,
   onNavigate,
 }: {
@@ -36,7 +45,7 @@ export default function CoreStudios({
         module === "shorts"
           ? "분석된 뉴스로 만드는 나만의 쇼츠"
           : module === "characters"
-            ? "나만의 캐릭터와 스토리로 1분 이내의 쇼츠 영상을 쉽게 제작하세요."
+            ? "보관함에서 선택한 캐릭터 작품"
             : module === "images"
               ? "아이디어와 뉴스를 이미지로 만드세요"
               : "뉴스를 모으고, 분석하고, 제작으로 이어갑니다"
